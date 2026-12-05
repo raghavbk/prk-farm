@@ -5,6 +5,11 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { getCurrentUser } from "@/lib/auth";
 import { getActiveTenantId } from "@/lib/tenant";
+import { totalSpent } from "@/lib/spend";
+import { formatCalendarDate } from "@/lib/format";
+import { formatDateTimeInTimeZone, timeZoneLabel } from "@/lib/timezone";
+import { getViewerTimeZone } from "@/lib/timezone-server";
+import { displayDescription, settlementNames } from "@/lib/settlement-label";
 import * as XLSX from "xlsx";
 import PDFDocument from "pdfkit";
 
@@ -20,6 +25,7 @@ type Member = {
 };
 
 type Split = { user_id: string; share_pct: number; share_amount: number };
+type PayerShare = { user_id: string; amount: number };
 
 type Expense = {
   id: string;
@@ -30,6 +36,9 @@ type Expense = {
   created_by: string;
   created_at: string;
   updated_at: string | null;
+  is_settlement: boolean;
+  /** Present when several members paid (each with their own amount); empty = paid_by paid it all. */
+  payers: PayerShare[];
   splits: Split[];
   tag_ids: string[];
 };
@@ -42,6 +51,8 @@ type ExportData = {
   members: Member[];
   tags: TagMeta[];
   expenses: Expense[];
+  /** Human-readable description (settlement ids → names). Not in the JSON export. */
+  labelOf: (e: Expense) => string;
 };
 
 // ---------------------------------------------------------------------------
@@ -92,6 +103,8 @@ async function fetchExportData(
     created_by: string;
     created_at: string;
     updated_at: string | null;
+    is_settlement: boolean | null;
+    expense_payers: { user_id: string; amount: number }[] | null;
     expense_splits: { user_id: string; share_pct: number; share_amount: number }[];
     expense_tags: { tag_id: string }[];
   };
@@ -99,7 +112,7 @@ async function fetchExportData(
   let expensesQuery = supabase
     .from("expenses")
     .select(
-      "id, description, amount, date, paid_by, created_by, created_at, updated_at, expense_splits(user_id, share_pct, share_amount), expense_tags(tag_id)"
+      "id, description, amount, date, paid_by, created_by, created_at, updated_at, is_settlement, expense_payers(user_id, amount), expense_splits(user_id, share_pct, share_amount), expense_tags(tag_id)"
     )
     .eq("group_id", groupId)
     .order("date", { ascending: false })
@@ -118,6 +131,8 @@ async function fetchExportData(
       created_by: e.created_by,
       created_at: e.created_at,
       updated_at: e.updated_at,
+      is_settlement: e.is_settlement === true,
+      payers: (e.expense_payers ?? []).map((p) => ({ user_id: p.user_id, amount: Number(p.amount) })),
       splits: (e.expense_splits ?? []).map((s) => ({
         user_id: s.user_id,
         share_pct: Number(s.share_pct),
@@ -133,12 +148,22 @@ async function fetchExportData(
       ? await supabase.from("tags").select("id, name, color").in("id", referencedTagIds)
       : { data: [] };
 
+  // Settlement rows store member ids; human-readable formats show names
+  // (lib/settlement-label). The JSON export keeps the stored text so a
+  // re-import round-trips exactly.
+  const names = await settlementNames(
+    supabase,
+    expenses,
+    new Map(members.map((m) => [m.id, m.display_name])),
+  );
+
   return {
     group: { id: group.id, name: group.name },
     tenantId,
     members,
     tags: (tagsRaw ?? []) as TagMeta[],
     expenses,
+    labelOf: (e) => displayDescription(e, (id) => names.get(id)),
   };
 }
 
@@ -146,11 +171,24 @@ async function fetchExportData(
 // Format generators
 // ---------------------------------------------------------------------------
 
+/** "Kiran" or, for several payers, "Kiran ₹30,000.00 + Pavan ₹30,000.00". */
+function paidByText(e: Expense, memberById: Map<string, string>): string {
+  const name = (id: string) => memberById.get(id) ?? id;
+  if (e.payers.length <= 1) return name(e.paid_by);
+  return e.payers
+    .map((p) => `${name(p.user_id)} ₹${p.amount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`)
+    .join(" + ");
+}
+
 function toJSON(data: ExportData): NextResponse {
   const payload = {
     version: 1,
     exported_at: new Date().toISOString(),
-    ...data,
+    group: data.group,
+    tenantId: data.tenantId,
+    members: data.members,
+    tags: data.tags,
+    expenses: data.expenses,
   };
   return new NextResponse(JSON.stringify(payload, null, 2), {
     headers: {
@@ -172,9 +210,9 @@ function toCSV(data: ExportData): NextResponse {
     ...expenses.map((e) => [
       e.id,
       e.date,
-      e.description,
+      data.labelOf(e),
       e.amount.toFixed(2),
-      memberById.get(e.paid_by) ?? e.paid_by,
+      paidByText(e, memberById),
       e.tag_ids.map((tid) => tagById.get(tid) ?? tid).join("; "),
       e.created_at,
     ]),
@@ -186,7 +224,7 @@ function toCSV(data: ExportData): NextResponse {
     ...expenses.flatMap((e) =>
       e.splits.map((s) => [
         e.id,
-        e.description,
+        data.labelOf(e),
         memberById.get(s.user_id) ?? s.user_id,
         s.share_pct.toFixed(2),
         s.share_amount.toFixed(2),
@@ -247,9 +285,9 @@ function toXLSX(data: ExportData): NextResponse {
     ...expenses.map((e) => [
       e.id,
       e.date,
-      e.description,
+      data.labelOf(e),
       e.amount,
-      memberById.get(e.paid_by) ?? e.paid_by,
+      paidByText(e, memberById),
       e.tag_ids.map((tid) => tagById.get(tid) ?? tid).join(", "),
       e.created_at,
     ]),
@@ -266,7 +304,7 @@ function toXLSX(data: ExportData): NextResponse {
     ...expenses.flatMap((e) =>
       e.splits.map((s) => [
         e.id,
-        e.description,
+        data.labelOf(e),
         memberById.get(s.user_id) ?? s.user_id,
         s.share_pct,
         s.share_amount,
@@ -306,7 +344,10 @@ function toXLSX(data: ExportData): NextResponse {
   });
 }
 
-async function toPDF(data: ExportData): Promise<NextResponse> {
+// `tz`: the viewer's zone for the "Exported" / "Generated" stamps (India
+// time when unknown).
+async function toPDF(data: ExportData, tz: string): Promise<NextResponse> {
+  const now = new Date();
   const { group, expenses, members, tags } = data;
   const memberById = new Map(members.map((m) => [m.id, m.display_name]));
   const tagById = new Map(tags.map((t) => [t.id, t.name]));
@@ -325,11 +366,12 @@ async function toPDF(data: ExportData): Promise<NextResponse> {
   doc.rect(0, 0, doc.page.width, 72).fill(DARK);
   doc.fill(GOLD).font("Helvetica-Bold").fontSize(20).text(group.name, 48, 22);
   doc.fill(MUTED).font("Helvetica").fontSize(9)
-    .text(`Expense Report  ·  Exported ${new Date().toLocaleDateString("en-IN", { day: "numeric", month: "long", year: "numeric" })}`, 48, 46);
+    .text(`Expense Report  ·  Exported ${now.toLocaleDateString("en-IN", { day: "numeric", month: "long", year: "numeric", timeZone: tz })}`, 48, 46);
   doc.moveDown(2.5);
 
   // Summary stats
-  const totalAmount = expenses.reduce((s, e) => s + e.amount, 0);
+  // Settlements are transfers, not spend (see lib/spend.ts).
+  const totalAmount = totalSpent(expenses);
   const stats = [
     ["Total Expenses", expenses.length.toString()],
     ["Total Amount", `₹${totalAmount.toLocaleString("en-IN")}`],
@@ -384,14 +426,14 @@ async function toPDF(data: ExportData): Promise<NextResponse> {
       doc.rect(44, rowY - 2, W + 8, 16).fill(bg);
     }
 
-    const paidByName = memberById.get(e.paid_by) ?? e.paid_by;
+    const paidByName = paidByText(e, memberById);
     const tagNames = e.tag_ids.map((tid) => tagById.get(tid) ?? "").filter(Boolean).join(", ");
     const amountStr = `₹${e.amount.toLocaleString("en-IN")}`;
-    const dateStr = new Date(e.date).toLocaleDateString("en-IN", { day: "2-digit", month: "short" });
+    const dateStr = formatCalendarDate(e.date, { day: "2-digit", month: "short" });
 
     doc.fill("#cccccc").font("Helvetica").fontSize(8.5);
     doc.text(dateStr, COL.date, rowY, { width: 60 });
-    doc.text(e.description, COL.desc, rowY, { width: 220 });
+    doc.text(data.labelOf(e), COL.desc, rowY, { width: 220 });
     doc.text(amountStr, COL.amount, rowY, { width: 90, align: "right" });
     doc.text(paidByName, COL.paid, rowY, { width: 90 });
 
@@ -406,7 +448,7 @@ async function toPDF(data: ExportData): Promise<NextResponse> {
   // Footer
   doc.moveDown(2);
   doc.fill(MUTED).font("Helvetica").fontSize(8)
-    .text(`Generated by Chukta Farm Share Ledger  ·  ${new Date().toISOString()}`, { align: "center" });
+    .text(`Generated by Chukta Farm Share Ledger  ·  ${formatDateTimeInTimeZone(tz, now)} ${timeZoneLabel(tz, now)}`, { align: "center" });
 
   doc.end();
   await done;
@@ -458,7 +500,7 @@ export async function GET(
   switch (format) {
     case "csv":  return toCSV(data);
     case "xlsx": return toXLSX(data);
-    case "pdf":  return toPDF(data);
+    case "pdf":  return toPDF(data, await getViewerTimeZone());
     default:     return toJSON(data);
   }
 }

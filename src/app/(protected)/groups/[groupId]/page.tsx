@@ -9,7 +9,14 @@ import { GroupDetailTabs, type TabMember, type TabExpense, type TabTransfer } fr
 import { I } from "@/components/ui/icons";
 import { formatInr, formatInrSigned, formatUpdatedAt } from "@/lib/format";
 import { ImportExportButtons } from "@/components/import-export-buttons";
-import { simplifyTransfers } from "@/lib/simplify-transfers";
+import { SETTLED_BELOW_PAISE, netPositionsPaise, simplifyTransfers } from "@/lib/simplify-transfers";
+import { fromPaise, toPaise } from "@/lib/money";
+import { totalSpent } from "@/lib/spend";
+import { latestActivity } from "@/lib/group-activity";
+import { payerLabel } from "@/lib/payers";
+import { ActiveGroupMarker } from "@/components/active-group-marker";
+import { displayDescription, settlementNames } from "@/lib/settlement-label";
+import { getViewerTimeZone } from "@/lib/timezone-server";
 
 type BalanceRow = { group_id: string; creditor_id: string; debtor_id: string; net_amount: number };
 
@@ -28,7 +35,7 @@ export default async function GroupDetailPage({ params }: { params: Promise<{ gr
       .eq("group_id", groupId),
     supabase
       .from("expenses")
-      .select("id, description, date, amount, paid_by, created_by, is_settlement, profiles!expenses_paid_by_fkey(display_name), expense_tags(tag_id, tags(id, name, color))")
+      .select("id, description, date, amount, paid_by, created_by, created_at, updated_at, is_settlement, profiles!expenses_paid_by_fkey(display_name), expense_payers(user_id), expense_tags(tag_id, tags(id, name, color))")
       .eq("group_id", groupId)
       .order("date", { ascending: false })
       .order("created_at", { ascending: false })
@@ -40,7 +47,7 @@ export default async function GroupDetailPage({ params }: { params: Promise<{ gr
         if (/is_settlement/.test(msg)) {
           const r2 = await supabase
             .from("expenses")
-            .select("id, description, date, amount, paid_by, created_by, profiles!expenses_paid_by_fkey(display_name), expense_tags(tag_id, tags(id, name, color))")
+            .select("id, description, date, amount, paid_by, created_by, created_at, updated_at, profiles!expenses_paid_by_fkey(display_name), expense_payers(user_id), expense_tags(tag_id, tags(id, name, color))")
             .eq("group_id", groupId)
             .order("date", { ascending: false })
             .order("created_at", { ascending: false });
@@ -51,7 +58,7 @@ export default async function GroupDetailPage({ params }: { params: Promise<{ gr
         if (/expense_tags|relationship/.test(msg)) {
           return supabase
             .from("expenses")
-            .select("id, description, date, amount, paid_by, created_by, profiles!expenses_paid_by_fkey(display_name)")
+            .select("id, description, date, amount, paid_by, created_by, created_at, updated_at, profiles!expenses_paid_by_fkey(display_name)")
             .eq("group_id", groupId)
             .order("date", { ascending: false })
             .order("created_at", { ascending: false });
@@ -80,19 +87,19 @@ export default async function GroupDetailPage({ params }: { params: Promise<{ gr
     amount: number;
     paid_by: string;
     created_by: string;
+    created_at: string;
+    updated_at: string;
     is_settlement: boolean;
     profiles: { display_name: string } | null;
+    expense_payers: { user_id: string }[] | null;
     expense_tags: { tag_id: string; tags: { id: string; name: string; color: string } | null }[];
   };
   const rawExpenses = (expensesRes.data ?? []) as unknown as ExpenseRow[];
   const balances = (balancesRes.data ?? []) as BalanceRow[];
 
-  // Per-member in-group net balance for the Members tab.
-  const netById = new Map<string, number>();
-  for (const b of balances) {
-    netById.set(b.creditor_id, (netById.get(b.creditor_id) ?? 0) + Number(b.net_amount));
-    netById.set(b.debtor_id, (netById.get(b.debtor_id) ?? 0) - Number(b.net_amount));
-  }
+  // Per-member in-group net balance for the Members tab (paise; rounded
+  // only for display).
+  const netPaiseById = netPositionsPaise(balances);
 
   const members: TabMember[] = rawMembers
     .filter((m) => m.profiles)
@@ -101,16 +108,23 @@ export default async function GroupDetailPage({ params }: { params: Promise<{ gr
       name: m.profiles!.display_name,
       email: m.profiles!.email,
       ownership_pct: Number(m.ownership_pct),
-      net_in_group: Math.round(netById.get(m.profiles!.id) ?? 0),
+      net_in_group: fromPaise(netPaiseById.get(m.profiles!.id) ?? 0),
     }));
+
+  // Settlement rows store member ids; show names instead (lib/settlement-label).
+  const names = await settlementNames(
+    supabase,
+    rawExpenses,
+    new Map(members.map((m) => [m.id, m.name])),
+  );
 
   const expenses: TabExpense[] = rawExpenses.map((e) => ({
     id: e.id,
-    description: e.description,
+    description: displayDescription(e, (id) => names.get(id)),
     date: e.date,
     amount: Number(e.amount),
     paid_by: e.paid_by,
-    paid_by_name: e.profiles?.display_name ?? "Unknown",
+    paid_by_name: payerLabel(e.profiles?.display_name ?? "Unknown", e.expense_payers?.length ?? 0),
     is_settlement: e.is_settlement ?? false,
     can_edit: e.created_by === user.id || isTenantOwner,
     edit_href: `/groups/${groupId}/expenses/${e.id}/edit`,
@@ -122,13 +136,14 @@ export default async function GroupDetailPage({ params }: { params: Promise<{ gr
   const transfers = simplifyTransfers(balances);
   // Raw pairwise: debtor pays creditor directly (no minimization).
   const rawTransfers: TabTransfer[] = balances
-    .filter((b) => Number(b.net_amount) > 1)
-    .map((b) => ({ from: b.debtor_id, to: b.creditor_id, amount: Math.round(Number(b.net_amount)) }));
+    .filter((b) => toPaise(b.net_amount) >= SETTLED_BELOW_PAISE)
+    .map((b) => ({ from: b.debtor_id, to: b.creditor_id, amount: fromPaise(toPaise(b.net_amount)) }));
 
-  // Exclude settlements from the total farm spend figure.
-  const total = expenses.filter((e) => !e.is_settlement).reduce((a, e) => a + e.amount, 0);
-  const myBal = netById.get(user.id) ?? 0;
-  const updatedLabel = formatUpdatedAt(group.updated_at);
+  // Settlements are transfers, not spend (see lib/spend.ts).
+  const total = totalSpent(expenses);
+  const myBal = fromPaise(netPaiseById.get(user.id) ?? 0);
+  // "Updated" = latest expense / settlement / edit, not just the group row.
+  const updatedLabel = formatUpdatedAt(latestActivity(group.updated_at, rawExpenses), await getViewerTimeZone());
 
   return (
     <ViewTransition
@@ -137,6 +152,8 @@ export default async function GroupDetailPage({ params }: { params: Promise<{ gr
       default="none"
     >
       <div style={{ viewTransitionName: "screen" }}>
+        {/* Opening a group's page makes it the active group (lib/workflow.ts). */}
+        <ActiveGroupMarker groupId={groupId} />
         <div
           className="mx-auto"
           style={{ maxWidth: 1120, padding: "clamp(18px, 3vw, 28px) clamp(18px, 4vw, 44px) 56px" }}
@@ -204,7 +221,8 @@ export default async function GroupDetailPage({ params }: { params: Promise<{ gr
                 {isTenantAdmin && (
                   <Link
                     href={`/groups/${groupId}/edit`}
-                    title="Edit group"
+                    title="Rename group"
+                    aria-label="Rename group"
                     style={{
                       display: "inline-flex",
                       alignItems: "center",
@@ -264,7 +282,13 @@ export default async function GroupDetailPage({ params }: { params: Promise<{ gr
             <Link href={`/groups/${groupId}/settle`} className="btn btn-ghost">
               <I.arrow size={14} /> Settle
             </Link>
-            <ImportExportButtons groupId={groupId} />
+            <Link href={`/groups/${groupId}/activities/new`} className="btn btn-ghost">
+              <I.leaf size={14} /> Log activity
+            </Link>
+            <Link href={`/timeline?show=activities&group=${groupId}`} className="btn btn-ghost">
+              <I.list size={14} /> Farm log
+            </Link>
+            {isTenantAdmin && <ImportExportButtons groupId={groupId} />}
 
             {/* Spacer */}
             <div style={{ flex: 1 }} />

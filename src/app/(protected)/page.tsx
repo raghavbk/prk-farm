@@ -8,21 +8,33 @@ import { SectionHeader } from "@/components/ui/section-header";
 import { GroupCard, type GroupCardMember } from "@/components/ui/group-card";
 import { ExpenseRow } from "@/components/ui/expense-row";
 import { ReportsCtaCard } from "@/components/ui/reports-cta-card";
+import { NotificationsButton } from "@/components/notifications-button";
 import { I } from "@/components/ui/icons";
-import { firstName } from "@/lib/format";
+import { firstName, formatInr } from "@/lib/format";
+import { spendByGroup, spendRows } from "@/lib/spend";
+import { displayRupees } from "@/lib/money";
+import { payerLabel } from "@/lib/payers";
+import { getMyBalanceSummary } from "@/lib/balance-summary-server";
+import { BalanceBasisToggle } from "@/components/balance-basis-toggle";
+import { byLatestActivity, latestActivityByGroup } from "@/lib/group-activity";
+import { hourInTimeZone, lastNDays } from "@/lib/timezone";
+import { getViewerTimeZone } from "@/lib/timezone-server";
+import { cookies } from "next/headers";
+import { ACTIVE_GROUP_COOKIE, logExpenseHref } from "@/lib/workflow";
+import { expenseHref } from "@/lib/expense-links";
+import { displayDescription, settlementNames } from "@/lib/settlement-label";
 
-function weekBuckets(rows: { date: string; amount: number }[]): { total: number; spark: number[] } {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+// Per-day spend for the 7-day window (oldest → today) in the viewer's zone.
+// Expense dates are calendar dates, so compare them as YYYY-MM-DD strings.
+function weekBuckets(
+  rows: { date: string; amount: number }[],
+  window: { start: string; end: string },
+): { total: number; spark: number[] } {
   const days: number[] = new Array(7).fill(0);
   let total = 0;
-  const cutoff = new Date(today);
-  cutoff.setDate(cutoff.getDate() - 6);
   for (const r of rows) {
-    const d = new Date(r.date);
-    d.setHours(0, 0, 0, 0);
-    if (d < cutoff || d > today) continue;
-    const offset = Math.round((d.getTime() - cutoff.getTime()) / 86_400_000);
+    if (r.date < window.start || r.date > window.end) continue;
+    const offset = Math.round((Date.parse(r.date) - Date.parse(window.start)) / 86_400_000);
     if (offset < 0 || offset > 6) continue;
     const amt = Number(r.amount) || 0;
     days[offset] += amt;
@@ -33,14 +45,14 @@ function weekBuckets(rows: { date: string; amount: number }[]): { total: number;
 
 type BalanceRow = { group_id: string; creditor_id: string; debtor_id: string; net_amount: number };
 
-function greet() {
-  const h = new Date().getHours();
+function greet(tz: string) {
+  const h = hourInTimeZone(tz);
   return h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
 }
 
-function formatDateHeader(d: Date) {
-  const weekday = d.toLocaleDateString("en-IN", { weekday: "short" });
-  const day = d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
+function formatDateHeader(d: Date, tz: string) {
+  const weekday = d.toLocaleDateString("en-IN", { weekday: "short", timeZone: tz });
+  const day = d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric", timeZone: tz });
   return `${weekday} · ${day}`;
 }
 
@@ -48,9 +60,13 @@ export default async function DashboardPage() {
   const { user, tenantId } = await requireUserAndTenant();
 
   const supabase = await createClient();
+  // "Last 7 days" in the viewer's time zone, today inclusive.
+  const tz = await getViewerTimeZone();
+  const last7 = lastNDays(tz, 7);
 
-  const [summaryRes, profileRes, tenantRes, groupsRes, pendingInvitesRes] = await Promise.all([
-    supabase.rpc("tenant_summary", { p_tenant_id: tenantId, p_user_id: user.id }),
+  const [summary, profileRes, tenantRes, groupsRes, pendingInvitesRes] = await Promise.all([
+    // Same basis as the sidebar and the Balances page (lib/balance-summary).
+    getMyBalanceSummary(tenantId, user.id),
     supabase.from("profiles").select("display_name").eq("id", user.id).single(),
     supabase.from("tenants").select("name").eq("id", tenantId).single(),
     supabase
@@ -68,10 +84,11 @@ export default async function DashboardPage() {
       .gt("expires_at", new Date().toISOString()),
   ]);
 
-  const totals = summaryRes.data?.[0] ?? { total_you_owe: 0, total_owed_to_you: 0 };
-  const totalYouOwe = Number(totals.total_you_owe) || 0;
-  const totalOwedToYou = Number(totals.total_owed_to_you) || 0;
-  const net = totalOwedToYou - totalYouOwe;
+  const totalYouOwe = summary.youOwe;
+  const totalOwedToYou = summary.owedToYou;
+  // Net as shown = shown owed − shown owe, so the three figures on screen add
+  // up (₹20,810 − ₹5,125 = ₹15,685). Each is rounded from exact paise.
+  const net = displayRupees(summary.owedPaise) - displayRupees(summary.owePaise);
   const profile = profileRes.data;
   const tenant = tenantRes.data;
   type GroupRow = {
@@ -89,15 +106,30 @@ export default async function DashboardPage() {
     ? await Promise.all([
         supabase
           .from("expenses")
-          .select("id, group_id, description, amount, date, paid_by, profiles!expenses_paid_by_fkey(display_name), groups!inner(name)")
+          .select("id, group_id, description, amount, date, paid_by, is_settlement, profiles!expenses_paid_by_fkey(display_name), expense_payers(user_id), groups!inner(name)")
           .in("group_id", groupIds)
+          .gte("date", last7.start)
+          .lte("date", last7.end)
           .order("date", { ascending: false })
           .order("created_at", { ascending: false })
           .limit(6),
         supabase.from("group_balances").select("*").in("group_id", groupIds),
-        supabase.from("expenses").select("group_id, amount, date").in("group_id", groupIds),
+        supabase.from("expenses").select("group_id, amount, date, is_settlement, created_at, updated_at").in("group_id", groupIds),
       ])
-    : [{ data: [] as unknown[] }, { data: [] as BalanceRow[] }, { data: [] as { group_id: string; amount: number; date: string }[] }];
+    : [
+        { data: [] as unknown[] },
+        { data: [] as BalanceRow[] },
+        {
+          data: [] as {
+            group_id: string;
+            amount: number;
+            date: string;
+            is_settlement: boolean | null;
+            created_at: string;
+            updated_at: string;
+          }[],
+        },
+      ];
 
   type ExpenseRowRaw = {
     id: string;
@@ -106,21 +138,34 @@ export default async function DashboardPage() {
     amount: number;
     date: string;
     paid_by: string;
+    is_settlement: boolean | null;
     profiles: { display_name: string } | null;
+    expense_payers: { user_id: string }[] | null;
     groups: { name: string } | null;
   };
   const recentExpenses = (expensesRes.data ?? []) as ExpenseRowRaw[];
   const balances = (balancesRes.data ?? []) as BalanceRow[];
-  const groupExpenseTotals = (groupTotalsRes.data ?? []) as { group_id: string; amount: number; date: string }[];
-  const week = weekBuckets(groupExpenseTotals);
+  const groupExpenseTotals = (groupTotalsRes.data ?? []) as {
+    group_id: string;
+    amount: number;
+    date: string;
+    is_settlement: boolean | null;
+    created_at: string;
+    updated_at: string;
+  }[];
+  // Settlements are transfers, not spend (see lib/spend.ts).
+  const week = weekBuckets(spendRows(groupExpenseTotals), last7);
+  const totalsByGroup = spendByGroup(groupExpenseTotals);
+  // "Updated" = latest expense / settlement / edit, not just the group row.
+  const activityByGroup = latestActivityByGroup(groups, groupExpenseTotals);
+  const groupsByActivity = byLatestActivity(groups, activityByGroup);
 
-  const totalsByGroup = new Map<string, { total: number; count: number }>();
-  for (const e of groupExpenseTotals) {
-    const cur = totalsByGroup.get(e.group_id) ?? { total: 0, count: 0 };
-    cur.total += Number(e.amount);
-    cur.count += 1;
-    totalsByGroup.set(e.group_id, cur);
+  // Settlement rows store member ids; show names instead (lib/settlement-label).
+  const knownNames = new Map<string, string>();
+  for (const g of groups) {
+    for (const m of g.group_members ?? []) if (m.profiles) knownNames.set(m.profiles.id, m.profiles.display_name);
   }
+  const names = await settlementNames(supabase, recentExpenses, knownNames);
 
   const myBalanceByGroup = new Map<string, number>();
   for (const b of balances) {
@@ -130,11 +175,14 @@ export default async function DashboardPage() {
     myBalanceByGroup.set(b.group_id, cur + delta);
   }
 
-  const greeting = greet();
+  const greeting = greet(tz);
   const first = firstName(profile?.display_name);
-  const today = formatDateHeader(new Date());
+  const today = formatDateHeader(new Date(), tz);
   const showDesktopLogExpense = groups.length > 0;
-  const firstGroupId = groups[0]?.id;
+  // Log expense opens the active group's form, or the group picker (item 10).
+  const activeGroupId = (await cookies()).get(ACTIVE_GROUP_COOKIE)?.value;
+  const activeGroup = groups.find((g) => g.id === activeGroupId) ?? null;
+  const logExpenseTarget = logExpenseHref(activeGroup?.id ?? null);
 
   // Surface tenant invites the user hasn't accepted yet. Skip any for the
   // active tenant (they're already in it) — the pending-invite unique index
@@ -244,7 +292,18 @@ export default async function DashboardPage() {
               <div className="eyebrow" style={{ marginBottom: 6 }}>
                 {today} · {tenant?.name ?? "Farm"}
               </div>
-              <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+              {/* The page title (h1); styled exactly as before. */}
+              <h1
+                style={{
+                  display: "flex",
+                  alignItems: "baseline",
+                  gap: 8,
+                  flexWrap: "wrap",
+                  margin: 0,
+                  fontSize: "inherit",
+                  fontWeight: "normal",
+                }}
+              >
                 <span style={{ fontSize: "clamp(18px, 2.2vw, 20px)", fontWeight: 500, color: "var(--ink-2)" }}>
                   {greeting},
                 </span>
@@ -258,20 +317,20 @@ export default async function DashboardPage() {
                 >
                   <em>{first}</em>
                 </span>
-              </div>
+              </h1>
             </div>
             <div className="hidden md:flex" style={{ gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                style={{ width: 40, padding: 0 }}
-                aria-label="Notifications"
-              >
-                <I.bell size={16} />
-              </button>
-              {showDesktopLogExpense && firstGroupId && (
+              <NotificationsButton
+                items={pendingInvites.map((i) => ({
+                  id: i.id,
+                  text: `You've been invited to join ${i.tenants?.name ?? "another tenant"}.`,
+                  href: `/auth/accept-invite?token=${encodeURIComponent(i.token)}`,
+                  action: `Accept ${i.tenants?.name ?? "invite"}`,
+                }))}
+              />
+              {showDesktopLogExpense && (
                 <Link
-                  href={`/groups/${firstGroupId}/expenses/new`}
+                  href={logExpenseTarget}
                   className="btn btn-accent shimmer"
                 >
                   <I.plus size={14} /> Log expense
@@ -279,6 +338,23 @@ export default async function DashboardPage() {
               )}
             </div>
           </div>
+
+          {/* The group you're working in (lib/workflow.ts). */}
+          <ActiveGroupStrip
+            group={
+              activeGroup
+                ? {
+                    id: activeGroup.id,
+                    name: activeGroup.name,
+                    memberCount: activeGroup.group_members?.length ?? 0,
+                    spent: totalsByGroup.get(activeGroup.id)?.total ?? 0,
+                    entries: totalsByGroup.get(activeGroup.id)?.count ?? 0,
+                    myBalance: myBalanceByGroup.get(activeGroup.id) ?? 0,
+                  }
+                : null
+            }
+            hasGroups={groups.length > 0}
+          />
 
           {/* Hero */}
           <div
@@ -341,6 +417,11 @@ export default async function DashboardPage() {
                   <MiniStat label="People owe you" amount={totalOwedToYou} tone="pos" />
                   <div style={{ width: 1, alignSelf: "stretch", background: "var(--rule)" }} />
                   <MiniStat label="You owe" amount={totalYouOwe} tone="neg" />
+                  <BalanceBasisToggle
+                    basis={summary.basis}
+                    className="eyebrow"
+                    style={{ color: "var(--ink-3)", alignSelf: "flex-end", paddingBottom: 2 }}
+                  />
                   {week.total > 0 && (
                     <>
                       <div style={{ width: 1, alignSelf: "stretch", background: "var(--rule)" }} />
@@ -388,7 +469,7 @@ export default async function DashboardPage() {
                 gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 320px), 1fr))",
               }}
             >
-              {groups.slice(0, 6).map((g, i) => {
+              {groupsByActivity.slice(0, 6).map((g, i) => {
                 const members: GroupCardMember[] = (g.group_members ?? [])
                   .map((gm) =>
                     gm.profiles ? { id: gm.profiles.id, name: gm.profiles.display_name } : null
@@ -396,7 +477,7 @@ export default async function DashboardPage() {
                   .filter((m): m is GroupCardMember => m !== null);
                 const totals = totalsByGroup.get(g.id) ?? { total: 0, count: 0 };
                 const myBal = myBalanceByGroup.get(g.id);
-                const updated = new Date(g.updated_at).toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+                const updated = new Date(activityByGroup.get(g.id) ?? g.updated_at).toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: tz });
                 return (
                   <GroupCard
                     key={g.id}
@@ -416,7 +497,7 @@ export default async function DashboardPage() {
 
           {/* Monthly statement — visible only once there's at least one
               group worth reporting on. */}
-          {groups.length > 0 && <ReportsCtaCard />}
+          {groups.length > 0 && <ReportsCtaCard tz={tz} />}
 
           {/* Recent */}
           <SectionHeader
@@ -428,10 +509,14 @@ export default async function DashboardPage() {
           {recentExpenses.length === 0 ? (
             <div className="card" style={{ padding: 32, textAlign: "center" }}>
               <div className="eyebrow" style={{ marginBottom: 6 }}>
-                No expenses yet
+                Nothing in the last 7 days
               </div>
               <p style={{ color: "var(--ink-3)", fontSize: 13, margin: 0 }}>
-                When someone logs one, it&rsquo;ll appear here.
+                Older entries are on the{" "}
+                <Link href="/timeline" style={{ color: "var(--ink)", textDecoration: "underline" }}>
+                  Timeline
+                </Link>
+                .
               </p>
             </div>
           ) : (
@@ -439,12 +524,12 @@ export default async function DashboardPage() {
               {recentExpenses.map((e, i) => (
                 <ExpenseRow
                   key={e.id}
-                  href={`/groups/${e.group_id}`}
-                  description={e.description}
+                  href={expenseHref(e.group_id, e.id)}
+                  description={displayDescription(e, (id) => names.get(id))}
                   amount={Number(e.amount)}
                   date={e.date}
                   paidById={e.paid_by}
-                  paidByName={e.profiles?.display_name ?? "Unknown"}
+                  paidByName={payerLabel(e.profiles?.display_name ?? "Unknown", e.expense_payers?.length ?? 0)}
                   groupName={e.groups?.name}
                   isLast={i === recentExpenses.length - 1}
                 />
@@ -454,5 +539,86 @@ export default async function DashboardPage() {
         </div>
       </div>
     </ViewTransition>
+  );
+}
+
+// "Working in <group>" strip at the top of Overview, so it's always clear
+// which group Log expense / Settle up act on.
+function ActiveGroupStrip({
+  group,
+  hasGroups,
+}: {
+  group: { id: string; name: string; memberCount: number; spent: number; entries: number; myBalance: number } | null;
+  hasGroups: boolean;
+}) {
+  if (!hasGroups) return null;
+  if (!group) {
+    return (
+      <section
+        aria-label="Current group"
+        className="card"
+        style={{ padding: "12px 16px", marginBottom: 16, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}
+      >
+        <span className="eyebrow">No group selected</span>
+        <span style={{ fontSize: 13, color: "var(--ink-3)", flex: "1 1 200px" }}>
+          Pick a group to log expenses and settle up.
+        </span>
+        <Link href="/groups" className="btn btn-accent" style={{ height: 34, fontSize: 12 }}>
+          Choose a group
+        </Link>
+      </section>
+    );
+  }
+  const bal = Math.round(group.myBalance);
+  return (
+    <section
+      aria-label={`Working in ${group.name}`}
+      className="card"
+      style={{
+        padding: "14px 18px",
+        marginBottom: 16,
+        display: "flex",
+        alignItems: "center",
+        gap: 16,
+        flexWrap: "wrap",
+        borderColor: "color-mix(in oklch, var(--accent) 35%, var(--rule))",
+        background: "color-mix(in oklch, var(--accent) 5%, var(--card))",
+      }}
+    >
+      <div style={{ flex: "1 1 220px", minWidth: 0 }}>
+        <div className="eyebrow" style={{ marginBottom: 4 }}>
+          Working in
+        </div>
+        <div style={{ display: "flex", alignItems: "baseline", gap: 10, flexWrap: "wrap" }}>
+          <Link
+            href={`/groups/${group.id}`}
+            className="serif"
+            style={{ fontSize: 24, color: "var(--ink)", textDecoration: "none", letterSpacing: "-0.01em" }}
+          >
+            {group.name}
+          </Link>
+          <span className="mono" style={{ fontSize: 11, color: "var(--ink-3)" }}>
+            {group.memberCount} members · {group.entries} entries · {formatInr(group.spent)}
+          </span>
+        </div>
+        <div style={{ fontSize: 12, marginTop: 4, color: bal > 0 ? "var(--pos)" : bal < 0 ? "var(--neg)" : "var(--ink-3)" }}>
+          {bal > 0 ? `You're owed ${formatInr(bal)} here` : bal < 0 ? `You owe ${formatInr(-bal)} here` : "You're settled up here"}
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+        <Link href={`/groups/${group.id}/expenses/new`} className="btn btn-accent" style={{ height: 34, fontSize: 12 }}>
+          <I.plus size={13} /> Log expense
+        </Link>
+        <Link href={`/groups/${group.id}/settle`} className="btn btn-ghost" style={{ height: 34, fontSize: 12 }}>
+          Settle up
+        </Link>
+        <Link href={`/groups/${group.id}`} className="btn btn-ghost" style={{ height: 34, fontSize: 12 }}>
+          Open group
+        </Link>
+        <Link href="/groups" className="mono" style={{ fontSize: 11, color: "var(--ink-3)", textTransform: "uppercase", letterSpacing: "0.08em", textDecoration: "none" }}>
+          Switch
+        </Link>
+      </div>
+    </section>
   );
 }

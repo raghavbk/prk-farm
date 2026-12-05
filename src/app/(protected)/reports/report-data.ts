@@ -7,6 +7,11 @@
 // ownership percentages change.
 
 import { createClient } from "@/lib/supabase/server";
+import { isSpend, spendByGroup, spendRows, totalSpent as sumSpent } from "@/lib/spend";
+import { fromPaise, toPaise } from "@/lib/money";
+import { simplifyNetPaise } from "@/lib/simplify-transfers";
+import { payersOf } from "@/lib/payers";
+import { DEFAULT_TIME_ZONE, ymdInTimeZone } from "@/lib/timezone";
 
 export type ReportRange = {
   start: string; // ISO yyyy-mm-dd, inclusive
@@ -54,6 +59,14 @@ export type ReportSettlement = {
   amount: number;
 };
 
+export type TagStat = {
+  id: string;
+  name: string;
+  color: string;
+  total: number;
+  count: number;
+};
+
 export type ReportData = {
   tenantName: string;
   range: ReportRange;
@@ -64,6 +77,7 @@ export type ReportData = {
   topExpenses: ReportExpense[]; // top 5 by amount in range
   groups: ReportGroupStat[]; // groups with activity in the period, by total desc
   settlements: ReportSettlement[];
+  tagStats: TagStat[]; // expense totals per tag for the period
   generatedAt: string; // ISO timestamp
   expenseCount: number;
 };
@@ -91,45 +105,27 @@ function priorWindow(range: ReportRange): { start: string; end: string } {
 // biggest creditor until everyone's net is within ₹1 of zero. Produces
 // the minimum number of transfers needed to clear the period.
 export function buildSettlements(members: ReportMember[]): ReportSettlement[] {
-  const creditors = members
-    .filter((m) => m.net > 1)
-    .map((m) => ({ id: m.id, name: m.name, n: m.net }))
-    .sort((a, b) => b.n - a.n);
-  const debtors = members
-    .filter((m) => m.net < -1)
-    .map((m) => ({ id: m.id, name: m.name, n: -m.net }))
-    .sort((a, b) => b.n - a.n);
-
-  const out: ReportSettlement[] = [];
-  let i = 0;
-  let j = 0;
-  while (i < debtors.length && j < creditors.length) {
-    const d = debtors[i];
-    const c = creditors[j];
-    const amt = Math.min(d.n, c.n);
-    if (amt > 1) {
-      out.push({
-        fromId: d.id,
-        fromName: d.name,
-        toId: c.id,
-        toName: c.name,
-        amount: Math.round(amt),
-      });
-    }
-    d.n -= amt;
-    c.n -= amt;
-    if (d.n < 1) i++;
-    if (c.n < 1) j++;
-  }
-  return out;
+  // Exact paise (lib/simplify-transfers); amounts are rounded only for display.
+  const nameOf = new Map(members.map((m) => [m.id, m.name]));
+  const net = new Map(members.map((m) => [m.id, toPaise(m.net)]));
+  return simplifyNetPaise(net).map((t) => ({
+    fromId: t.from,
+    fromName: nameOf.get(t.from) ?? "Unknown",
+    toId: t.to,
+    toName: nameOf.get(t.to) ?? "Unknown",
+    amount: t.amount,
+  }));
 }
 
 export async function fetchReportData(
   tenantId: string,
   range: ReportRange,
   currentUserId: string,
+  // Optional: pass a pre-created client (e.g. admin client for cron jobs).
+  // When omitted, creates a user-scoped client via cookie.
+  clientOverride?: Awaited<ReturnType<typeof createClient>>,
 ): Promise<ReportData> {
-  const supabase = await createClient();
+  const supabase = clientOverride ?? (await createClient());
 
   // The Supabase clients return user-scoped JWTs, so RLS already
   // restricts us to this tenant's data. No extra `tenant_id` filter
@@ -147,10 +143,12 @@ export async function fetchReportData(
     supabase
       .from("expenses")
       .select(
-        "id, group_id, description, amount, date, paid_by, " +
+        "id, group_id, description, amount, date, paid_by, is_settlement, " +
           "profiles!expenses_paid_by_fkey(display_name), " +
           "groups!inner(id, name, tenant_id), " +
-          "expense_splits(user_id, share_amount)",
+          "expense_splits(user_id, share_amount), " +
+          "expense_payers(user_id, amount), " +
+          "expense_tags(tag_id, tags(id, name, color))",
       )
       .eq("groups.tenant_id", tenantId)
       .gte("date", range.start)
@@ -168,34 +166,45 @@ export async function fetchReportData(
     amount: number;
     date: string;
     paid_by: string;
+    is_settlement: boolean | null;
     profiles: { display_name: string } | null;
     groups: { id: string; name: string; tenant_id: string } | null;
     expense_splits: { user_id: string; share_amount: number }[] | null;
+    expense_payers: { user_id: string; amount: number }[] | null;
+    expense_tags: { tag_id: string; tags: { id: string; name: string; color: string } | null }[] | null;
   };
 
   const memberRows = (membersRes.data ?? []) as unknown as MemberRow[];
   const groupRows = (groupsRes.data ?? []) as unknown as GroupRow[];
   const expenseRows = (expensesRes.data ?? []) as unknown as ExpenseRow[];
+  // Spend figures (totals, per-group, top expenses, paid / share) exclude
+  // settlements: they are transfers, not spend (see lib/spend.ts). Each
+  // member's net still includes them, since net is a balance and feeds the
+  // settle-up suggestions below.
+  const spendExpenseRows = spendRows(expenseRows);
 
   const nameByMember = new Map<string, string>();
   for (const m of memberRows) {
     if (m.profiles) nameByMember.set(m.profiles.id, m.profiles.display_name);
   }
 
-  // Per-member paid + owes-share accumulators.
+  // Per-member accumulators, in paise. paid/owes = spend only; net = balance
+  // (spend and settlements).
   const paidBy = new Map<string, number>();
   const owesBy = new Map<string, number>();
-  for (const m of memberRows) {
-    if (m.profiles) {
-      paidBy.set(m.profiles.id, 0);
-      owesBy.set(m.profiles.id, 0);
-    }
-  }
+  const netBy = new Map<string, number>();
+  const add = (m: Map<string, number>, id: string, paise: number) => m.set(id, (m.get(id) ?? 0) + paise);
   for (const e of expenseRows) {
-    const amt = Number(e.amount);
-    paidBy.set(e.paid_by, (paidBy.get(e.paid_by) ?? 0) + amt);
+    const spend = isSpend(e);
+    // Each payer is credited with their own amount (multi-payer, 013).
+    for (const p of payersOf(e)) {
+      if (spend) add(paidBy, p.user_id, p.paidPaise);
+      add(netBy, p.user_id, p.paidPaise);
+    }
     for (const s of e.expense_splits ?? []) {
-      owesBy.set(s.user_id, (owesBy.get(s.user_id) ?? 0) + Number(s.share_amount));
+      const share = toPaise(s.share_amount);
+      if (spend) add(owesBy, s.user_id, share);
+      add(netBy, s.user_id, -share);
     }
   }
 
@@ -203,20 +212,18 @@ export async function fetchReportData(
     .filter((m) => m.profiles)
     .map((m) => {
       const id = m.profiles!.id;
-      const paid = paidBy.get(id) ?? 0;
-      const owesShare = owesBy.get(id) ?? 0;
       return {
         id,
         name: m.profiles!.display_name,
-        paid,
-        owesShare,
-        net: paid - owesShare,
+        paid: fromPaise(paidBy.get(id) ?? 0),
+        owesShare: fromPaise(owesBy.get(id) ?? 0),
+        net: fromPaise(netBy.get(id) ?? 0),
       };
     })
     .sort((a, b) => b.paid - a.paid);
 
   // Top 5 expenses by amount.
-  const topExpenses: ReportExpense[] = [...expenseRows]
+  const topExpenses: ReportExpense[] = [...spendExpenseRows]
     .sort((a, b) => Number(b.amount) - Number(a.amount))
     .slice(0, 5)
     .map((e) => ({
@@ -230,15 +237,9 @@ export async function fetchReportData(
       groupName: e.groups?.name ?? "—",
     }));
 
-  // Per-group totals in the period.
-  const groupTotal = new Map<string, { total: number; count: number }>();
-  for (const e of expenseRows) {
-    const cur = groupTotal.get(e.group_id) ?? { total: 0, count: 0 };
-    cur.total += Number(e.amount);
-    cur.count += 1;
-    groupTotal.set(e.group_id, cur);
-  }
-  const totalSpent = Array.from(groupTotal.values()).reduce((a, g) => a + g.total, 0);
+  // Per-group spend in the period.
+  const groupTotal = spendByGroup(expenseRows);
+  const totalSpent = sumSpent(expenseRows);
 
   // Prior-period totals for delta. Fetched only for groups with activity in
   // the current window so we don't pull data we won't display.
@@ -248,13 +249,12 @@ export async function fetchReportData(
   if (activeGroupIds.length > 0) {
     const prevRes = await supabase
       .from("expenses")
-      .select("group_id, amount")
+      .select("group_id, amount, is_settlement")
       .in("group_id", activeGroupIds)
       .gte("date", prev.start)
       .lte("date", prev.end);
-    for (const r of (prevRes.data ?? []) as { group_id: string; amount: number }[]) {
-      prevTotals.set(r.group_id, (prevTotals.get(r.group_id) ?? 0) + Number(r.amount));
-    }
+    const prevRows = (prevRes.data ?? []) as { group_id: string; amount: number; is_settlement: boolean | null }[];
+    for (const [id, v] of spendByGroup(prevRows)) prevTotals.set(id, v.total);
   }
 
   const groups: ReportGroupStat[] = groupRows
@@ -283,8 +283,30 @@ export async function fetchReportData(
     .sort((a, b) => b.total - a.total);
 
   const settlements = buildSettlements(members);
-  const totalToSettle = settlements.reduce((a, s) => a + s.amount, 0);
+  const totalToSettle = fromPaise(settlements.reduce((a, s) => a + toPaise(s.amount), 0));
   const myStat = members.find((m) => m.id === currentUserId) ?? null;
+
+  // Tag breakdown: sum expense amounts per tag (excluding settlements).
+  const tagMap = new Map<string, TagStat>();
+  for (const row of spendExpenseRows) {
+    const amt = Number(row.amount);
+    const etags = row.expense_tags ?? [];
+    if (etags.length === 0) {
+      const cur = tagMap.get("__none__") ?? { id: "__none__", name: "Uncategorized", color: "#666", total: 0, count: 0 };
+      cur.total += amt;
+      cur.count += 1;
+      tagMap.set("__none__", cur);
+    } else {
+      for (const et of etags) {
+        if (!et.tags) continue;
+        const cur = tagMap.get(et.tags.id) ?? { id: et.tags.id, name: et.tags.name, color: et.tags.color, total: 0, count: 0 };
+        cur.total += amt;
+        cur.count += 1;
+        tagMap.set(et.tags.id, cur);
+      }
+    }
+  }
+  const tagStats: TagStat[] = Array.from(tagMap.values()).sort((a, b) => b.total - a.total);
 
   return {
     tenantName,
@@ -296,6 +318,7 @@ export async function fetchReportData(
     topExpenses,
     groups,
     settlements,
+    tagStats,
     generatedAt: new Date().toISOString(),
     expenseCount: expenseRows.length,
   };
@@ -330,8 +353,13 @@ export type RangePresetId =
 
 // "monthly" is the default delivery; it always means *last calendar month*
 // (matches the cron that runs on the 1st of each month).
-export function rangeForPreset(preset: RangePresetId, now: Date = new Date()): ReportRange {
-  const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+export function rangeForPreset(
+  preset: RangePresetId,
+  now: Date = new Date(),
+  tz: string = DEFAULT_TIME_ZONE,
+): ReportRange {
+  // "Today" is the viewer's calendar date (UTC-midnight Date for arithmetic).
+  const today = new Date(`${ymdInTimeZone(tz, now)}T00:00:00Z`);
   switch (preset) {
     case "last-month": {
       const lastMonth = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - 1, 1));
@@ -396,7 +424,7 @@ export function rangeForPreset(preset: RangePresetId, now: Date = new Date()): R
     }
     case "custom": {
       // Caller should supply explicit start/end; fall through to this-month.
-      return rangeForPreset("this-month", now);
+      return rangeForPreset("this-month", now, tz);
     }
   }
 }

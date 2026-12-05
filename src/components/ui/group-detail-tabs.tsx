@@ -4,7 +4,10 @@ import { useState, useRef, useEffect } from "react";
 import { Avatar } from "./avatar";
 import { BalanceRibbon } from "./balance-ribbon";
 import { I } from "./icons";
-import { formatInr, formatInrSigned, firstName } from "@/lib/format";
+import { formatCalendarDate, formatInr, formatInrSigned, firstName } from "@/lib/format";
+import { TagBreakdown, buildTagStats } from "./tag-breakdown";
+import { totalSpent } from "@/lib/spend";
+import { expenseAnchorId } from "@/lib/expense-links";
 
 export type TabMember = {
   id: string;
@@ -65,7 +68,18 @@ export function GroupDetailTabs({
       <div
         role="tablist"
         aria-label="Group sections"
-        style={{ display: "flex", gap: 2, borderBottom: "1px solid var(--rule)", marginBottom: 16 }}
+        // Scrolls sideways on narrow screens instead of cutting tabs off.
+        className="tab-row"
+        style={{
+          display: "flex",
+          gap: 2,
+          borderBottom: "1px solid var(--rule)",
+          marginBottom: 16,
+          overflowX: "auto",
+          overscrollBehaviorX: "contain",
+          scrollbarWidth: "none",
+          WebkitOverflowScrolling: "touch",
+        }}
       >
         {tabs.map((t) => (
           <button
@@ -85,6 +99,8 @@ export function GroupDetailTabs({
               borderColor: tab === t.id ? "var(--accent)" : "transparent",
               marginBottom: -1,
               transition: "all 0.15s",
+              flexShrink: 0,
+              whiteSpace: "nowrap",
             }}
           >
             {t.label}
@@ -124,6 +140,7 @@ function EmptyState({ title, sub }: { title: string; sub?: string }) {
 }
 
 function ExpensesTab({ expenses, groupId }: { expenses: TabExpense[]; groupId: string }) {
+  useFlashLinkedRow();
   const [filterTags, setFilterTags]       = useState<string[]>([]);
   const [filterPaidBy, setFilterPaidBy]   = useState("");
   const [filterDesc, setFilterDesc]       = useState("");
@@ -234,7 +251,7 @@ function ExpensesTab({ expenses, groupId }: { expenses: TabExpense[]; groupId: s
                 color: "#000",
                 borderRadius: 999,
                 padding: "1px 6px",
-                fontSize: 10,
+                fontSize: 11,
                 fontWeight: 700,
                 lineHeight: 1.4,
               }}>
@@ -318,7 +335,7 @@ function ExpensesTab({ expenses, groupId }: { expenses: TabExpense[]; groupId: s
               </span>
               <span style={{ width: 2, height: 2, borderRadius: "50%", background: "var(--ink-4)", flexShrink: 0 }} />
               <span className="mono tnum" style={{ fontSize: 11, color: "var(--ink-2)", fontWeight: 500 }}>
-                {formatInr(filtered.filter((e) => !e.is_settlement).reduce((sum, e) => sum + e.amount, 0))}
+                {formatInr(totalSpent(filtered))}
               </span>
               <button
                 type="button"
@@ -443,6 +460,51 @@ function ExpensesTab({ expenses, groupId }: { expenses: TabExpense[]; groupId: s
         )}
       </div>
 
+      {/* ── Where money went ─────────────────────────────── */}
+      {(() => {
+        const tagStats = buildTagStats(expenses);
+        if (tagStats.length === 0) return null;
+        const grandTotal = totalSpent(expenses);
+        return (
+          <details style={{ marginBottom: 16 }}>
+            <summary
+              style={{
+                cursor: "pointer",
+                listStyle: "none",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "10px 16px",
+                borderRadius: 12,
+                border: "1px solid var(--rule)",
+                background: "var(--card)",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span className="eyebrow">Where the money went</span>
+                <span className="mono" style={{ fontSize: 11, color: "var(--ink-4)" }}>
+                  {tagStats.length} {tagStats.length === 1 ? "category" : "categories"}
+                </span>
+              </div>
+              <span className="eyebrow" style={{ color: "var(--ink-4)" }}>
+                <I.chevronD size={10} />
+              </span>
+            </summary>
+            <div
+              style={{
+                padding: "16px 18px",
+                marginTop: 4,
+                borderRadius: 12,
+                border: "1px solid var(--rule)",
+                background: "var(--card)",
+              }}
+            >
+              <TagBreakdown stats={tagStats} grandTotal={grandTotal} />
+            </div>
+          </details>
+        );
+      })()}
+
       {/* ── Expense list ──────────────────────────────────── */}
       <div className="card" style={{ overflow: "hidden", padding: 0 }}>
         {filtered.length === 0 ? (
@@ -452,10 +514,12 @@ function ExpensesTab({ expenses, groupId }: { expenses: TabExpense[]; groupId: s
           />
         ) : (
           filtered.map((e, i) => {
-            const day = new Date(e.date).toLocaleDateString("en-IN", { day: "numeric", month: "short" });
+            const day = formatCalendarDate(e.date);
             return (
               <div
                 key={e.id}
+                id={expenseAnchorId(e.id)}
+                className="expense-row"
                 style={{
                   padding: "16px 18px",
                   display: "flex",
@@ -486,7 +550,7 @@ function ExpensesTab({ expenses, groupId }: { expenses: TabExpense[]; groupId: s
                     {e.is_settlement && (
                       <span style={{
                         flexShrink: 0,
-                        fontSize: 9,
+                        fontSize: 11,
                         fontFamily: "var(--font-mono)",
                         letterSpacing: "0.08em",
                         textTransform: "uppercase",
@@ -528,7 +592,7 @@ function ExpensesTab({ expenses, groupId }: { expenses: TabExpense[]; groupId: s
                             background: t.color + "22",
                             border: `1px solid ${t.color}55`,
                             color: t.color,
-                            fontSize: 10.5,
+                            fontSize: 11,
                             fontWeight: 500,
                             letterSpacing: "-0.01em",
                           }}
@@ -634,7 +698,7 @@ function MembersTab({
             <div style={{ fontSize: 14, fontWeight: 500, color: "var(--ink)" }}>
               {m.name}
               {m.id === currentUserId && (
-                <span className="badge badge-muted" style={{ marginLeft: 8, fontSize: 9 }}>
+                <span className="badge badge-muted" style={{ marginLeft: 8, fontSize: 11 }}>
                   YOU
                 </span>
               )}
@@ -746,7 +810,7 @@ function BalancesTab({
                   padding: "3px 10px",
                   borderRadius: 999,
                   border: "none",
-                  fontSize: 10,
+                  fontSize: 11,
                   fontFamily: "var(--font-mono)",
                   textTransform: "uppercase",
                   letterSpacing: "0.08em",
@@ -808,7 +872,7 @@ function BalancesTab({
                 <span style={{ fontSize: 13, color: "var(--ink-2)" }}>{firstName(from.name)}</span>
                 <div style={{ flex: 1, display: "flex", alignItems: "center", gap: 4, color: "var(--ink-4)" }}>
                   <div style={{ flex: 1, height: 1, background: "var(--rule)" }} />
-                  <span className="mono" style={{ fontSize: 10, textTransform: "uppercase", letterSpacing: "0.1em" }}>
+                  <span className="mono" style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.1em" }}>
                     pays
                   </span>
                   <div style={{ flex: 1, height: 1, background: "var(--rule)" }} />
@@ -835,4 +899,28 @@ function BalancesTab({
       </div>
     </div>
   );
+}
+
+// Links from Overview / Timeline point at #expense-<id> (lib/expense-links).
+// Scroll that row into view and flash it. A class is toggled on the DOM node
+// directly: :target doesn't update on client-side navigation, and no React
+// state is needed.
+function useFlashLinkedRow() {
+  useEffect(() => {
+    const flash = () => {
+      const id = decodeURIComponent(window.location.hash.slice(1));
+      if (!id.startsWith("expense-")) return;
+      const el = document.getElementById(id);
+      if (!el) return;
+      const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      el.scrollIntoView({ block: "center", behavior: reduce ? "auto" : "smooth" });
+      el.classList.remove("row-flash");
+      void el.offsetWidth; // restart the animation
+      el.classList.add("row-flash");
+      window.setTimeout(() => el.classList.remove("row-flash"), 2600);
+    };
+    flash();
+    window.addEventListener("hashchange", flash);
+    return () => window.removeEventListener("hashchange", flash);
+  }, []);
 }

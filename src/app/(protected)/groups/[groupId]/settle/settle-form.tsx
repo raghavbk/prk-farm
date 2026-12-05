@@ -1,7 +1,9 @@
 "use client";
 
-import { useActionState, useState, useEffect } from "react";
+import { useActionState, useState } from "react";
 import { recordSettlement, type SettlementResult } from "@/actions/settlement";
+import { defaultSettlement, overpaymentWarning } from "@/lib/settle-defaults";
+import { toPaise } from "@/lib/money";
 
 type Member = { id: string; name: string };
 
@@ -10,40 +12,50 @@ type Props = {
   members: Member[];
   currentUserId: string;
   balanceMap: Record<string, number>;
+  /** Today in the viewer's time zone (YYYY-MM-DD). */
+  today: string;
 };
 
-export function SettleForm({ groupId, members, currentUserId, balanceMap }: Props) {
+export function SettleForm({ groupId, members, currentUserId, balanceMap, today }: Props) {
   const [state, formAction, pending] = useActionState<SettlementResult, FormData>(
     recordSettlement,
     undefined
   );
 
-  const defaultTo = members.find((m) => m.id !== currentUserId)?.id ?? "";
+  // Prefill from the largest outstanding balance involving the user.
+  const initial = defaultSettlement(balanceMap, currentUserId, members.map((m) => m.id));
+  const [fromId, setFromId] = useState(initial.fromId);
+  const [toId, setToId] = useState(initial.toId);
+  // null = use the pre-filled balance value; string = user override
+  const [editedAmount, setEditedAmount] = useState<string | null>(null);
 
-  const [fromId, setFromId] = useState(currentUserId);
-  const [toId, setToId] = useState(defaultTo);
-  const [amount, setAmount] = useState("");
+  // Derive pre-fill from the balance map whenever from/to changes.
+  // group_balances stores ONE row per pair with net_amount > 0.
+  // Key format: "debtor_id:creditor_id" (from owes to).
+  const prefillAmount = balanceMap[`${fromId}:${toId}`];
+  const amount = editedAmount ?? (prefillAmount && prefillAmount > 0 ? String(prefillAmount) : "");
 
-  // Pre-fill amount when from/to changes.
-  // group_balances stores ONE row per pair with net_amount > 0 (nets both directions).
-  // Key format: "debtor_id:creditor_id" — from=debtor, to=creditor is the natural direction.
-  // Also check the reverse so we surface the balance even if direction is flipped.
-  useEffect(() => {
-    const forward = balanceMap[`${fromId}:${toId}`]; // from owes to
-    if (forward && forward > 0) {
-      setAmount(String(forward));
-    } else {
-      setAmount("");
-    }
-  }, [fromId, toId, balanceMap]);
+  function handleFromChange(id: string) {
+    // From and To can't be the same member: picking the current "To" as
+    // "From" swaps them.
+    if (id === toId) setToId(fromId);
+    setFromId(id);
+    setEditedAmount(null); // reset user override so pre-fill re-applies
+  }
+
+  function handleToChange(id: string) {
+    setToId(id);
+    setEditedAmount(null);
+  }
 
   const forwardBalance = balanceMap[`${fromId}:${toId}`]; // from owes to → natural settlement
   const reverseBalance = balanceMap[`${toId}:${fromId}`]; // to owes from → reversed direction
   const fromName = members.find((m) => m.id === fromId)?.name ?? "";
   const toName = members.find((m) => m.id === toId)?.name ?? "";
+  const overpay = fromId !== toId ? overpaymentWarning(toPaise(amount), forwardBalance, fromName, toName) : null;
 
   return (
-    <form action={formAction} className="mt-6 space-y-5">
+    <form action={formAction} className="mt-6 space-y-5" data-guard="settle">
       <input type="hidden" name="groupId" value={groupId} />
 
       <div>
@@ -53,7 +65,7 @@ export function SettleForm({ groupId, members, currentUserId, balanceMap }: Prop
           name="fromId"
           required
           value={fromId}
-          onChange={(e) => setFromId(e.target.value)}
+          onChange={(e) => handleFromChange(e.target.value)}
           className="input-warm"
         >
           {members.map((m) => (
@@ -69,12 +81,14 @@ export function SettleForm({ groupId, members, currentUserId, balanceMap }: Prop
           name="toId"
           required
           value={toId}
-          onChange={(e) => setToId(e.target.value)}
+          onChange={(e) => handleToChange(e.target.value)}
           className="input-warm"
         >
-          {members.map((m) => (
-            <option key={m.id} value={m.id}>{m.name}</option>
-          ))}
+          {members
+            .filter((m) => m.id !== fromId)
+            .map((m) => (
+              <option key={m.id} value={m.id}>{m.name}</option>
+            ))}
         </select>
       </div>
 
@@ -89,7 +103,7 @@ export function SettleForm({ groupId, members, currentUserId, balanceMap }: Prop
           step="0.01"
           placeholder="0.00"
           value={amount}
-          onChange={(e) => setAmount(e.target.value)}
+          onChange={(e) => setEditedAmount(e.target.value)}
           className="input-warm"
         />
         {fromId === toId && (
@@ -114,6 +128,11 @@ export function SettleForm({ groupId, members, currentUserId, balanceMap }: Prop
             {" "}— consider swapping From / To.
           </p>
         )}
+        {overpay && (
+          <p role="status" style={{ fontSize: 12, color: "var(--neg)", marginTop: 6, lineHeight: 1.4 }}>
+            {overpay}
+          </p>
+        )}
         {fromId !== toId && !forwardBalance && !reverseBalance && (
           <p style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 6 }}>
             No outstanding balance between these members.
@@ -128,7 +147,7 @@ export function SettleForm({ groupId, members, currentUserId, balanceMap }: Prop
           id="date"
           name="date"
           required
-          defaultValue={new Date().toISOString().split("T")[0]}
+          defaultValue={today}
           className="input-warm"
         />
       </div>

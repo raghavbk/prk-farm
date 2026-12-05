@@ -6,6 +6,7 @@ import { getCurrentUser } from "@/lib/auth";
 import { getActiveTenantId } from "@/lib/tenant";
 import { canManageTenant } from "@/lib/platform";
 import { logAction } from "@/lib/audit";
+import { settlementDescription } from "@/lib/settlement-label";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
@@ -26,7 +27,7 @@ export async function recordSettlement(
   const toId      = formData.get("toId") as string;
   const amount    = parseFloat(formData.get("amount") as string);
   const date      = formData.get("date") as string;
-  const notes     = (formData.get("notes") as string).trim();
+  const notes     = ((formData.get("notes") as string | null) ?? "").trim();
 
   if (!fromId || !toId || fromId === toId) return { error: "Select two different members" };
   if (!amount || amount <= 0) return { error: "Amount must be greater than zero" };
@@ -53,7 +54,20 @@ export async function recordSettlement(
   if (!group) return { error: "Group not found" };
 
   const admin = createAdminClient();
-  const description = notes || `Settlement from ${fromId} to ${toId}`;
+
+  // Both parties must be in the group; the service-role insert below
+  // bypasses RLS, so this is the only check.
+  const { data: parties } = await admin
+    .from("group_members")
+    .select("user_id")
+    .eq("group_id", groupId)
+    .in("user_id", [fromId, toId]);
+  if ((parties ?? []).length !== 2) {
+    return { error: "Both members must belong to this group" };
+  }
+  // Ids, not names: names are rendered at display time (lib/settlement-label)
+  // so they stay right after a rename, and match the existing rows.
+  const description = notes || settlementDescription(fromId, toId);
 
   // Insert settlement as an expense flagged is_settlement=true.
   const { data: expense, error: expErr } = await admin
@@ -80,7 +94,10 @@ export async function recordSettlement(
     share_amount: amount,
   });
 
-  if (splitErr) return { error: splitErr.message };
+  if (splitErr) {
+    await admin.from("expenses").delete().eq("id", expense.id);
+    return { error: splitErr.message };
+  }
 
   await logAction({
     tenantId,
