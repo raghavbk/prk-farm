@@ -1,6 +1,7 @@
 "use client";
 
 import { formatInr } from "@/lib/format";
+import { isSpend } from "@/lib/spend";
 
 export type TagStat = {
   id: string;
@@ -60,7 +61,7 @@ export function TagBreakdown({ stats, grandTotal }: Props) {
               </span>
               <span
                 className="mono"
-                style={{ fontSize: 10, color: "var(--ink-4)", flexShrink: 0 }}
+                style={{ fontSize: 11, color: "var(--ink-4)", flexShrink: 0 }}
               >
                 {tag.count}
               </span>
@@ -97,7 +98,7 @@ export function TagBreakdown({ stats, grandTotal }: Props) {
               </span>
               <span
                 className="mono"
-                style={{ fontSize: 10, color: "var(--ink-4)", marginLeft: 4 }}
+                style={{ fontSize: 11, color: "var(--ink-4)", marginLeft: 4 }}
               >
                 {Math.round(pct)}%
               </span>
@@ -116,7 +117,7 @@ export function buildTagStats(
   const map = new Map<string, TagStat>();
 
   for (const e of expenses) {
-    if (e.is_settlement) continue;
+    if (!isSpend(e)) continue;
     const amt = Number(e.amount);
     const tags = e.tags ?? [];
 

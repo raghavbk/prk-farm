@@ -6,6 +6,13 @@ import { I } from "./icons";
 import { Avatar } from "./avatar";
 import { ThemeToggle } from "./theme-toggle";
 import { formatInr } from "@/lib/format";
+import { BalanceBasisToggle } from "@/components/balance-basis-toggle";
+import type { BalanceBasis } from "@/lib/balance-summary";
+import { isWorkflowPath } from "@/lib/workflow";
+import { useCurrentGroup, type GroupSummary } from "@/components/use-active-group";
+import { GroupContextPanel } from "./group-context-panel";
+
+const LOCKED_HINT = "Finish or cancel this form to switch group";
 
 type NavItem = {
   href: string;
@@ -22,8 +29,12 @@ type Props = {
   userRoleLabel: string;
   totalYouOwe: number;
   totalOwedToYou: number;
+  /** Which balance basis the totals use; the label toggles it. */
+  balanceBasis?: BalanceBasis;
   isTenantAdmin: boolean;
   hasMultipleTenants: boolean;
+  /** The tenant's groups (to name the current group). */
+  groups?: GroupSummary[];
 };
 
 export function Sidebar({
@@ -34,15 +45,20 @@ export function Sidebar({
   userRoleLabel,
   totalYouOwe,
   totalOwedToYou,
+  balanceBasis = "simplified",
   isTenantAdmin,
   hasMultipleTenants,
+  groups = [],
 }: Props) {
   const pathname = usePathname() ?? "/";
+  // Inside a group workflow, switching group is disabled (lib/workflow.ts).
+  const locked = isWorkflowPath(pathname);
+  const currentGroup = useCurrentGroup(groups, pathname);
 
   const items: NavItem[] = [
     { href: "/", label: "Overview", Icon: I.home, match: (p) => p === "/" },
     { href: "/balances", label: "Balances", Icon: I.scale, match: (p) => p.startsWith("/balances") },
-    { href: "/groups", label: "Groups", Icon: I.users, match: (p) => p.startsWith("/groups") },
+    { href: "/groups", label: "All groups", Icon: I.users, match: (p) => p === "/groups" || p === "/groups/new" },
     { href: "/timeline", label: "Timeline", Icon: I.chart, match: (p) => p.startsWith("/timeline") },
     { href: "/reports", label: "Reports", Icon: I.receipt, match: (p) => p.startsWith("/reports") },
   ];
@@ -108,14 +124,14 @@ export function Sidebar({
               >
                 {tenantName}
               </span>
-              <span style={{ display: "block", fontSize: 10, color: "var(--ink-3)", fontFamily: "var(--font-mono)" }}>
+              <span style={{ display: "block", fontSize: 11, color: "var(--ink-3)", fontFamily: "var(--font-mono)" }}>
                 {tenantMemberCount} {tenantMemberCount === 1 ? "member" : "members"}
               </span>
             </span>
             {hasMultipleTenants && <I.chevron size={14} stroke="var(--ink-3)" />}
           </>
         );
-        return hasMultipleTenants ? (
+        return hasMultipleTenants && !locked ? (
           <Link href="/tenants" style={cardStyle}>
             {inside}
           </Link>
@@ -128,6 +144,28 @@ export function Sidebar({
       <nav style={{ display: "flex", flexDirection: "column", gap: 2 }}>
         {items.map((it) => {
           const active = it.match ? it.match(pathname) : pathname === it.href;
+          if (locked && it.href === "/groups") {
+            return (
+              <span
+                key={it.href}
+                aria-disabled="true"
+                title={LOCKED_HINT}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 10,
+                  padding: "9px 10px",
+                  borderRadius: 8,
+                  color: "var(--ink-4)",
+                  fontSize: 13,
+                  cursor: "not-allowed",
+                }}
+              >
+                <it.Icon size={16} stroke="currentColor" />
+                <span style={{ flex: 1 }}>{it.label}</span>
+              </span>
+            );
+          }
           return (
             <Link
               key={it.href}
@@ -153,30 +191,11 @@ export function Sidebar({
           );
         })}
 
-        {/* Log expense — inline accent action, not a destination */}
-        <div style={{ height: 6 }} />
-        <Link
-          href="/groups"
-          className="log-expense-nav"
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-            padding: "9px 10px",
-            borderRadius: 8,
-            textDecoration: "none",
-            background: "color-mix(in oklch, var(--accent) 10%, transparent)",
-            color: "var(--accent)",
-            fontSize: 13,
-            fontWeight: 500,
-            transition: "background 0.15s",
-          }}
-        >
-          <I.plus size={16} />
-          <span>Log expense</span>
-        </Link>
         <style>{`.log-expense-nav:hover { background: color-mix(in oklch, var(--accent) 18%, transparent) !important; }`}</style>
       </nav>
+
+      {/* The group you're working in, and its actions. */}
+      <GroupContextPanel group={currentGroup} pathname={pathname} isTenantAdmin={isTenantAdmin} locked={locked} />
 
       <div style={{ flex: 1 }} />
 
@@ -190,8 +209,12 @@ export function Sidebar({
           marginBottom: 10,
         }}
       >
-        <div className="eyebrow" style={{ marginBottom: 10 }}>
-          Your position
+        <div
+          className="eyebrow"
+          style={{ marginBottom: 10, display: "flex", justifyContent: "space-between", gap: 8 }}
+        >
+          <span>Your position</span>
+          <BalanceBasisToggle basis={balanceBasis} />
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
           <span style={{ fontSize: 12, color: "var(--ink-3)" }}>Owed to you</span>
@@ -223,7 +246,7 @@ export function Sidebar({
           >
             {userName}
           </div>
-          <div style={{ fontSize: 10, color: "var(--ink-3)", fontFamily: "var(--font-mono)", textTransform: "uppercase", letterSpacing: "0.08em" }}>
+          <div style={{ fontSize: 11, color: "var(--ink-3)", fontFamily: "var(--font-mono)", textTransform: "uppercase", letterSpacing: "0.08em" }}>
             {userRoleLabel}
           </div>
         </div>

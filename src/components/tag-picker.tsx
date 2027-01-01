@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, useTransition, useRef, useEffect } from "react";
+import { useState, useTransition, useRef, useEffect, useId } from "react";
 import { createTagAction, updateTagAction } from "@/actions/tags";
 import type { Tag } from "@/lib/types";
+import { findTagByName, normalizeTagName, suggestTags } from "@/lib/tag-match";
 
 const PRESET_COLORS = [
   { label: "Gold",       value: "#d4a853" },
@@ -19,9 +20,12 @@ type Props = {
   tenantId: string;
   availableTags: Tag[];
   selectedTagIds?: string[];
+  /** Tags already used in this group's expenses; suggested first. */
+  groupTagIds?: string[];
 };
 
-export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Props) {
+export function TagPicker({ tenantId, availableTags, selectedTagIds = [], groupTagIds = [] }: Props) {
+  const labelId = useId();
   const [available, setAvailable] = useState<Tag[]>(availableTags);
   const [selected, setSelected] = useState<Tag[]>(
     availableTags.filter((t) => selectedTagIds.includes(t.id))
@@ -63,14 +67,16 @@ export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Prop
     if (open && !editingTagId) inputRef.current?.focus();
   }, [open, editingTagId]);
 
-  const unselected = available.filter(
-    (t) =>
-      !selected.find((s) => s.id === t.id) &&
-      t.name.toLowerCase().includes(query.toLowerCase())
+  // Case- and space-insensitive (lib/tag-match): typing "VIjay" offers the
+  // existing "Vijay" instead of creating a variant. Group tags come first.
+  const groupTagSet = new Set(groupTagIds);
+  const unselected = suggestTags(
+    available.filter((t) => !selected.find((s) => s.id === t.id)),
+    query,
+    groupTagSet,
   );
-  const canCreate =
-    query.trim().length > 0 &&
-    !available.find((t) => t.name.toLowerCase() === query.trim().toLowerCase());
+  const exactMatch = findTagByName(available, query);
+  const canCreate = normalizeTagName(query).length > 0 && !exactMatch;
 
   function select(tag: Tag) {
     setSelected((prev) => [...prev, tag]);
@@ -136,18 +142,22 @@ export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Prop
         <input key={t.id} type="hidden" name="tagIds" value={t.id} />
       ))}
 
-      <label className="section-label mb-2 block">Tags</label>
+      <div id={labelId} className="section-label mb-2 block">
+        Tags
+      </div>
 
-      {/* Selected chips */}
+      {/* Selected chips (a labelled group; the "Add tags" button opens the picker) */}
       <div
+        role="group"
+        aria-labelledby={labelId}
         style={{
           display: "flex",
           flexWrap: "wrap",
           gap: 6,
           padding: "8px 10px",
           borderRadius: 12,
-          border: "1px solid var(--rule-strong, #1c1c22)",
-          background: "var(--surface-warm, #111114)",
+          border: "1px solid var(--rule)",
+          background: "var(--surface-2)",
           cursor: "text",
           minHeight: 42,
           alignItems: "center",
@@ -175,7 +185,7 @@ export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Prop
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); startEdit(t); }}
-              aria-label={`Edit ${t.name}`}
+              aria-label={`Edit tag ${t.name}`}
               title="Edit tag"
               style={{ background: "none", border: "none", cursor: "pointer", padding: "0 1px", color: t.color, fontSize: 11, lineHeight: 1, opacity: 0.6 }}
             >
@@ -184,16 +194,31 @@ export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Prop
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); remove(t.id); }}
-              aria-label={`Remove ${t.name}`}
+              aria-label={`Remove tag ${t.name}`}
+              title="Remove tag"
               style={{ background: "none", border: "none", cursor: "pointer", padding: "0 2px", color: t.color, fontSize: 14, lineHeight: 1, opacity: 0.7 }}
             >
               ×
             </button>
           </span>
         ))}
-        <span style={{ fontSize: 13, color: "var(--ink-3, #555)", paddingLeft: selected.length ? 2 : 4 }}>
+        <button
+          type="button"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          aria-label={selected.length === 0 ? "Add tags" : "Add another tag"}
+          onClick={(e) => { e.stopPropagation(); setOpen(true); setEditingTagId(null); }}
+          style={{
+            fontSize: 13,
+            color: "var(--ink-3)",
+            paddingLeft: selected.length ? 2 : 4,
+            background: "none",
+            border: "none",
+            cursor: "pointer",
+          }}
+        >
           {selected.length === 0 ? "Add tags…" : "+"}
-        </span>
+        </button>
       </div>
 
       {/* Dropdown */}
@@ -206,8 +231,8 @@ export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Prop
             right: 0,
             zIndex: 50,
             borderRadius: 12,
-            border: "1px solid var(--rule-strong, #1c1c22)",
-            background: "var(--card, #111114)",
+            border: "1px solid var(--rule)",
+            background: "var(--card)",
             boxShadow: "0 8px 32px rgba(0,0,0,0.5)",
             overflow: "hidden",
           }}
@@ -225,8 +250,8 @@ export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Prop
                 maxLength={32}
                 style={{
                   width: "100%",
-                  background: "var(--surface-warm, #0c0c0f)",
-                  border: "1px solid var(--rule, #1a1a20)",
+                  background: "var(--surface-2)",
+                  border: "1px solid var(--rule)",
                   borderRadius: 8,
                   padding: "7px 10px",
                   fontSize: 13,
@@ -270,7 +295,7 @@ export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Prop
                   disabled={isEditPending || !editName.trim()}
                   style={{
                     flex: 1, padding: "7px 12px", borderRadius: 8, border: "none",
-                    background: "var(--accent, #d4a853)", color: "#000",
+                    background: "var(--accent)", color: "var(--accent-ink)",
                     fontSize: 13, fontWeight: 600,
                     cursor: isEditPending ? "wait" : "pointer",
                     opacity: isEditPending ? 0.7 : 1,
@@ -301,10 +326,11 @@ export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Prop
                   value={query}
                   onChange={(e) => { setQuery(e.target.value); setShowCreate(false); setCreateError(null); }}
                   placeholder="Search or type new tag…"
+                  aria-label="Search or create a tag"
                   style={{
                     width: "100%",
-                    background: "var(--surface-warm, #0c0c0f)",
-                    border: "1px solid var(--rule, #1a1a20)",
+                    background: "var(--surface-2)",
+                    border: "1px solid var(--rule)",
                     borderRadius: 8,
                     padding: "7px 10px",
                     fontSize: 13,
@@ -315,7 +341,9 @@ export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Prop
                     if (e.key === "Escape") { setOpen(false); setQuery(""); }
                     if (e.key === "Enter") {
                       e.preventDefault();
-                      if (canCreate) setShowCreate(true);
+                      if (exactMatch) {
+                        if (!selected.find((s) => s.id === exactMatch.id)) select(exactMatch);
+                      } else if (canCreate) setShowCreate(true);
                       else if (unselected.length === 1) select(unselected[0]);
                     }
                   }}
@@ -354,7 +382,7 @@ export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Prop
                         type="button"
                         onClick={() => startEdit(t)}
                         title="Edit tag"
-                        aria-label={`Edit ${t.name}`}
+                        aria-label={`Edit tag ${t.name}`}
                         style={{
                           background: "none", border: "none",
                           cursor: "pointer", padding: "4px 6px",
@@ -386,7 +414,7 @@ export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Prop
                         display: "flex", alignItems: "center", gap: 8,
                         width: "100%", padding: "7px 8px", borderRadius: 8,
                         border: "none", background: "none", cursor: "pointer",
-                        color: "var(--accent, #d4a853)", fontSize: 13, textAlign: "left",
+                        color: "var(--accent)", fontSize: 13, textAlign: "left",
                         fontFamily: "var(--font-mono)", letterSpacing: "0.04em", textTransform: "uppercase",
                       }}
                     >
@@ -425,7 +453,7 @@ export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Prop
                           disabled={isPending}
                           style={{
                             flex: 1, padding: "7px 12px", borderRadius: 8, border: "none",
-                            background: "var(--accent, #d4a853)", color: "#000",
+                            background: "var(--accent)", color: "var(--accent-ink)",
                             fontSize: 13, fontWeight: 600,
                             cursor: isPending ? "wait" : "pointer",
                             opacity: isPending ? 0.7 : 1,
@@ -455,7 +483,7 @@ export function TagPicker({ tenantId, availableTags, selectedTagIds = [] }: Prop
       )}
 
       <style>{`
-        .tag-option:hover { background: var(--surface-warm, #0c0c0f) !important; }
+        .tag-option:hover { background: var(--surface-2) !important; }
         .tag-edit-btn { opacity: 0; transition: opacity 0.15s; }
         .tag-row:hover .tag-edit-btn { opacity: 1; }
       `}</style>

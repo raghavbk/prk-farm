@@ -1,8 +1,10 @@
-import { requireUserAndTenant } from "@/lib/auth";
 import { createClient } from "@/lib/supabase/server";
-import { notFound } from "next/navigation";
 import { ViewTransition } from "react";
-import { ExpenseForm } from "./expense-form";
+import { ExpenseEditor } from "@/components/expense-editor";
+import { WorkflowHeader } from "@/components/workflow-header";
+import { requireWorkflowGroup } from "@/lib/group-context-server";
+import { getViewerTimeZone } from "@/lib/timezone-server";
+import { ymdInTimeZone } from "@/lib/timezone";
 import type { Tag } from "@/lib/types";
 
 export default async function NewExpensePage({
@@ -11,15 +13,16 @@ export default async function NewExpensePage({
   params: Promise<{ groupId: string }>;
 }) {
   const { groupId } = await params;
-  const { user, tenantId } = await requireUserAndTenant();
+  // Membership + active-group checks (deep links to another group's
+  // workflow go to the group picker).
+  const { user, tenantId, group } = await requireWorkflowGroup(groupId, `/groups/${groupId}/expenses/new`);
 
   const supabase = await createClient();
 
-  const [groupRes, membersRes, tagsRes] = await Promise.all([
-    supabase.from("groups").select("id, name").eq("id", groupId).single(),
+  const [membersRes, tagsRes] = await Promise.all([
     supabase
       .from("group_members")
-      .select("user_id, profiles(display_name)")
+      .select("user_id, ownership_pct, profiles(display_name)")
       .eq("group_id", groupId),
     supabase
       .from("tags")
@@ -28,17 +31,23 @@ export default async function NewExpensePage({
       .order("name"),
   ]);
 
-  if (!groupRes.data) notFound();
-  const group = groupRes.data;
 
   const memberOptions = (membersRes.data ?? []).map((m) => ({
     userId: m.user_id,
     displayName:
       (m.profiles as unknown as { display_name: string })?.display_name ??
       "Unknown",
+    ownershipPct: Number(m.ownership_pct),
   }));
+  const today = ymdInTimeZone(await getViewerTimeZone());
 
   const tags = (tagsRes.data ?? []) as Tag[];
+  // Tags already used in this group, suggested first in the picker.
+  const { data: groupTagRows } = await supabase
+    .from("expense_tags")
+    .select("tag_id, expenses!inner(group_id)")
+    .eq("expenses.group_id", groupId);
+  const groupTagIds = [...new Set((groupTagRows ?? []).map((r) => r.tag_id as string))];
 
   return (
     <ViewTransition
@@ -47,14 +56,16 @@ export default async function NewExpensePage({
       default="none"
     >
     <main className="mx-auto w-full max-w-[1120px] px-5 sm:px-8 py-8 sm:py-10">
-      <h1 className="font-display text-2xl font-bold text-ink">Add Expense</h1>
-      <p className="mt-1 text-sm text-ink-muted">to {group.name}</p>
-      <ExpenseForm
+      <WorkflowHeader groupId={groupId} groupName={group.name} title="Add Expense" preposition="to" />
+      <ExpenseEditor
+        mode="add"
         groupId={groupId}
         members={memberOptions}
         currentUserId={user.id}
         tenantId={tenantId}
         availableTags={tags}
+        groupTagIds={groupTagIds}
+        today={today}
       />
     </main>
     </ViewTransition>

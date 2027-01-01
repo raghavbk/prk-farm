@@ -5,6 +5,8 @@ import { isCurrentUserPlatformAdmin } from "@/lib/platform";
 import { redirect } from "next/navigation";
 import { cookies, headers } from "next/headers";
 import { Sidebar } from "@/components/ui/sidebar";
+import { UnsavedChangesProvider } from "@/components/unsaved-changes";
+import { getMyBalanceSummary } from "@/lib/balance-summary-server";
 import { TabBar } from "@/components/ui/tab-bar";
 import { MobileTopBar } from "@/components/ui/mobile-top-bar";
 import { SessionSwitchBanner } from "@/components/ui/session-switch-banner";
@@ -43,15 +45,21 @@ export default async function ProtectedLayout({
     redirect("/auth/resume");
   }
 
-  const [tenantRes, memberCountRes, profileRes, membershipRes, summaryRes, myTenantCountRes, isPlatform] = await Promise.all([
+  const [tenantRes, memberCountRes, profileRes, membershipRes, summary, myTenantCountRes, isPlatform, groupsRes] = await Promise.all([
     supabase.from("tenants").select("name").eq("id", activeTenantId).single(),
     supabase.from("tenant_members").select("user_id", { count: "exact", head: true }).eq("tenant_id", activeTenantId),
     supabase.from("profiles").select("display_name").eq("id", user.id).single(),
     supabase.from("tenant_members").select("role").eq("tenant_id", activeTenantId).eq("user_id", user.id).maybeSingle(),
-    supabase.rpc("tenant_summary", { p_tenant_id: activeTenantId, p_user_id: user.id }),
+    // Same basis as Overview and the Balances page (lib/balance-summary).
+    getMyBalanceSummary(activeTenantId, user.id),
     supabase.from("tenant_members").select("tenant_id", { count: "exact", head: true }).eq("user_id", user.id),
     isCurrentUserPlatformAdmin(),
+    // Names the current group in the sidebar / top bar.
+    supabase.from("groups").select("id, name, group_members(user_id)").eq("tenant_id", activeTenantId).order("name"),
   ]);
+  const groups = ((groupsRes.data ?? []) as { id: string; name: string; group_members: { user_id: string }[] | null }[]).map(
+    (g) => ({ id: g.id, name: g.name, memberCount: g.group_members?.length ?? 0 }),
+  );
 
   // Stale cookie (tenant deleted, env swap) — /auth/resume rewrites it.
   if (!tenantRes.data || !membershipRes.data) {
@@ -64,7 +72,6 @@ export default async function ProtectedLayout({
   const role = membershipRes.data.role;
   const roleLabel = role === "admin" ? "Tenant Admin" : "Member";
   const isAdmin = role === "admin" || isPlatform;
-  const totals = summaryRes.data?.[0] ?? { total_you_owe: 0, total_owed_to_you: 0 };
   const hasMultipleTenants = (myTenantCountRes.count ?? 0) > 1;
 
   // Flash set by /auth/callback when an invite link swapped in a new session.
@@ -76,6 +83,7 @@ export default async function ProtectedLayout({
     previousEmail.toLowerCase() !== user.email.toLowerCase();
 
   return (
+    <UnsavedChangesProvider>
     <div style={{ display: "flex", minHeight: "100vh", background: "var(--bg)", color: "var(--ink)" }}>
       <Sidebar
         tenantName={tenantName}
@@ -83,13 +91,15 @@ export default async function ProtectedLayout({
         userName={userName}
         userId={user.id}
         userRoleLabel={roleLabel}
-        totalYouOwe={Number(totals.total_you_owe) || 0}
-        totalOwedToYou={Number(totals.total_owed_to_you) || 0}
+        totalYouOwe={summary.youOwe}
+        totalOwedToYou={summary.owedToYou}
+        balanceBasis={summary.basis}
         isTenantAdmin={isAdmin}
         hasMultipleTenants={hasMultipleTenants}
+        groups={groups}
       />
       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
-        <MobileTopBar tenantName={tenantName} />
+        <MobileTopBar tenantName={tenantName} groups={groups} />
         {showSwitchBanner && user.email && (
           <SessionSwitchBanner previousEmail={previousEmail} currentEmail={user.email} />
         )}
@@ -99,6 +109,7 @@ export default async function ProtectedLayout({
       </div>
       <TabBar />
     </div>
+    </UnsavedChangesProvider>
   );
 }
 

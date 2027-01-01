@@ -170,6 +170,18 @@ export async function updateGroup(
   const trimmedName = name.trim();
   const trimmedGroupId = groupId.trim();
 
+  // Renaming is an edit of this group: the user must be in it (or a tenant /
+  // platform admin).
+  if (!(await canManageTenant(tenantId))) {
+    const { data: groupMembership } = await supabase
+      .from("group_members")
+      .select("user_id")
+      .eq("group_id", trimmedGroupId)
+      .eq("user_id", user.id)
+      .maybeSingle();
+    if (!groupMembership) return { error: "You are not a member of this group" };
+  }
+
   const admin = createAdminClient();
   const { data: group, error } = await admin
     .from("groups")
@@ -240,6 +252,8 @@ export async function setOwnership(
     p_allocations: allocations,
   });
   if (rpcError) return { error: rpcError.message };
+  // Ownership is group-level activity: reflect it in the "Updated" date.
+  await admin.from("groups").update({ updated_at: new Date().toISOString() }).eq("id", groupId);
 
   await logAction({
     tenantId,
