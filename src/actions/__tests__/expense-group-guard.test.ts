@@ -7,6 +7,12 @@ vi.mock("@/lib/auth", () => ({ getCurrentUser: () => getCurrentUserMock() }));
 const canManageTenantMock = vi.fn();
 vi.mock("@/lib/platform", () => ({ canManageTenant: () => canManageTenantMock() }));
 vi.mock("@/lib/audit", () => ({ logAction: vi.fn() }));
+const notifyMock = vi.fn();
+const SNAPSHOT = { id: "e1" };
+vi.mock("@/lib/notify", () => ({
+  snapshotExpense: vi.fn(async () => SNAPSHOT),
+  notifyExpenseChange: (p: unknown) => notifyMock(p),
+}));
 vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
 vi.mock("next/navigation", () => ({
   redirect: vi.fn((p: string) => {
@@ -121,5 +127,27 @@ describe("editExpense / deleteExpense", () => {
 
   it("deleteExpense rejects a groupId that isn't the expense's group", async () => {
     expect(await deleteExpense("e1", "g2")).toEqual({ error: "Expense not found in this group" });
+  });
+});
+
+describe("notifications", () => {
+  const payers = JSON.stringify([{ userId: "me", amount: 100 }]);
+  const base = { tenantId: "t1", actorId: "me" };
+
+  it("go out after add, edit and delete", async () => {
+    await expect(addExpense(undefined, fd({ ...BASE, groupId: "g1", payers }))).rejects.toThrow("NEXT_REDIRECT");
+    expect(notifyMock).toHaveBeenLastCalledWith({ ...base, event: "created", expenseId: "new-id" });
+
+    tables.expenses = { data: { id: "e1", group_id: "g1", amount: 100, created_by: "me", groups: { tenant_id: "t1" } }, error: null };
+    await expect(editExpense(undefined, fd({ ...BASE, expenseId: "e1", groupId: "g1", payers }))).rejects.toThrow("NEXT_REDIRECT");
+    expect(notifyMock).toHaveBeenLastCalledWith({ ...base, event: "updated", expenseId: "e1", before: SNAPSHOT });
+
+    await expect(deleteExpense("e1", "g1")).rejects.toThrow("NEXT_REDIRECT");
+    expect(notifyMock).toHaveBeenLastCalledWith({ ...base, event: "deleted", expenseId: "e1", before: SNAPSHOT });
+  });
+
+  it("don't go out when the change is rejected", async () => {
+    await deleteExpense("e1", "g2");
+    expect(notifyMock).not.toHaveBeenCalled();
   });
 });
