@@ -5,6 +5,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { getCurrentUser } from "@/lib/auth";
 import { canManageTenant } from "@/lib/platform";
 import { logAction } from "@/lib/audit";
+import { notifyExpenseChange, snapshotExpense } from "@/lib/notify";
 import {
   computeSplits,
   customSplits,
@@ -203,6 +204,12 @@ export async function addExpense(
       confirmed_duplicate: formData.get("confirmDuplicate") === "1",
     },
   });
+  await notifyExpenseChange({
+    event: "created",
+    tenantId: group.tenant_id,
+    actorId: user.id,
+    expenseId: String(expenseId),
+  });
 
   revalidatePath(`/groups/${groupId}`);
   redirect(`/groups/${groupId}`);
@@ -274,6 +281,7 @@ export async function editExpense(
 
   const tagIds = await tenantTagIds(writer, tenantId, parsed.tagIds);
 
+  const before = await snapshotExpense(expenseId);
   const { error } = await writer.rpc("save_expense", {
     p_expense_id: expenseId,
     p_group_id: existing.group_id,
@@ -295,6 +303,10 @@ export async function editExpense(
       split_changed: splits !== null,
     },
   });
+  // Without the "before" state we can't tell what changed, so skip.
+  if (before) {
+    await notifyExpenseChange({ event: "updated", tenantId, actorId: user.id, expenseId, before });
+  }
 
   revalidatePath(`/groups/${existing.group_id}`);
   redirect(`/groups/${existing.group_id}`);
@@ -338,6 +350,7 @@ export async function deleteExpense(expenseId: string, groupId: string) {
   }
   const writer = isElevated ? createAdminClient() : supabase;
 
+  const before = await snapshotExpense(expenseId);
   const { error } = await writer.from("expenses").delete().eq("id", expenseId);
   if (error) return { error: error.message };
 
@@ -348,6 +361,7 @@ export async function deleteExpense(expenseId: string, groupId: string) {
     resourceId: expenseId,
     metadata: { group_id: groupId },
   });
+  await notifyExpenseChange({ event: "deleted", tenantId, actorId: user.id, expenseId, before });
 
   revalidatePath(`/groups/${groupId}`);
   redirect(`/groups/${groupId}`);

@@ -7,6 +7,8 @@ import { cookies, headers } from "next/headers";
 import { Sidebar } from "@/components/ui/sidebar";
 import { UnsavedChangesProvider } from "@/components/unsaved-changes";
 import { getMyBalanceSummary } from "@/lib/balance-summary-server";
+import { getNotificationFeed, getPendingInvites, inviteItems } from "@/lib/notifications-server";
+import { NotificationsRefresher } from "@/components/notifications-refresher";
 import { TabBar } from "@/components/ui/tab-bar";
 import { MobileTopBar } from "@/components/ui/mobile-top-bar";
 import { SessionSwitchBanner } from "@/components/ui/session-switch-banner";
@@ -45,7 +47,7 @@ export default async function ProtectedLayout({
     redirect("/auth/resume");
   }
 
-  const [tenantRes, memberCountRes, profileRes, membershipRes, summary, myTenantCountRes, isPlatform, groupsRes] = await Promise.all([
+  const [tenantRes, memberCountRes, profileRes, membershipRes, summary, myTenantCountRes, isPlatform, groupsRes, feed, pendingInvites] = await Promise.all([
     supabase.from("tenants").select("name").eq("id", activeTenantId).single(),
     supabase.from("tenant_members").select("user_id", { count: "exact", head: true }).eq("tenant_id", activeTenantId),
     supabase.from("profiles").select("display_name").eq("id", user.id).single(),
@@ -56,6 +58,9 @@ export default async function ProtectedLayout({
     isCurrentUserPlatformAdmin(),
     // Names the current group in the sidebar / top bar.
     supabase.from("groups").select("id, name, group_members(user_id)").eq("tenant_id", activeTenantId).order("name"),
+    // The mobile bell; Overview shows the same feed on desktop.
+    getNotificationFeed(activeTenantId, user.id),
+    getPendingInvites(activeTenantId),
   ]);
   const groups = ((groupsRes.data ?? []) as { id: string; name: string; group_members: { user_id: string }[] | null }[]).map(
     (g) => ({ id: g.id, name: g.name, memberCount: g.group_members?.length ?? 0 }),
@@ -99,7 +104,16 @@ export default async function ProtectedLayout({
         groups={groups}
       />
       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
-        <MobileTopBar tenantName={tenantName} groups={groups} />
+        <NotificationsRefresher />
+        <MobileTopBar
+          tenantName={tenantName}
+          groups={groups}
+          bell={{
+            items: inviteItems(pendingInvites),
+            notifications: feed.notifications,
+            unreadCount: feed.unreadCount,
+          }}
+        />
         {showSwitchBanner && user.email && (
           <SessionSwitchBanner previousEmail={previousEmail} currentEmail={user.email} />
         )}

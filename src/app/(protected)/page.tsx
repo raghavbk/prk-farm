@@ -9,6 +9,7 @@ import { GroupCard, type GroupCardMember } from "@/components/ui/group-card";
 import { ExpenseRow } from "@/components/ui/expense-row";
 import { ReportsCtaCard } from "@/components/ui/reports-cta-card";
 import { NotificationsButton } from "@/components/notifications-button";
+import { getNotificationFeed, getPendingInvites, inviteItems } from "@/lib/notifications-server";
 import { I } from "@/components/ui/icons";
 import { firstName, formatInr } from "@/lib/format";
 import { spendByGroup, spendRows } from "@/lib/spend";
@@ -64,7 +65,7 @@ export default async function DashboardPage() {
   const tz = await getViewerTimeZone();
   const last7 = lastNDays(tz, 7);
 
-  const [summary, profileRes, tenantRes, groupsRes, pendingInvitesRes] = await Promise.all([
+  const [summary, profileRes, tenantRes, groupsRes, pendingInvites, feed] = await Promise.all([
     // Same basis as the sidebar and the Balances page (lib/balance-summary).
     getMyBalanceSummary(tenantId, user.id),
     supabase.from("profiles").select("display_name").eq("id", user.id).single(),
@@ -74,14 +75,8 @@ export default async function DashboardPage() {
       .select("id, name, created_at, updated_at, group_members(user_id, profiles(id, display_name))")
       .eq("tenant_id", tenantId)
       .order("updated_at", { ascending: false }),
-    // RLS policy on tenant_invites lets the invitee see their own pending
-    // invites even before they're a member. Filter tenants to the ones they
-    // aren't already in below.
-    supabase
-      .from("tenant_invites")
-      .select("id, token, tenant_id, role, expires_at, tenants(name)")
-      .eq("status", "pending")
-      .gt("expires_at", new Date().toISOString()),
+    getPendingInvites(tenantId),
+    getNotificationFeed(tenantId, user.id),
   ]);
 
   const totalYouOwe = summary.youOwe;
@@ -183,22 +178,6 @@ export default async function DashboardPage() {
   const activeGroupId = (await cookies()).get(ACTIVE_GROUP_COOKIE)?.value;
   const activeGroup = groups.find((g) => g.id === activeGroupId) ?? null;
   const logExpenseTarget = logExpenseHref(activeGroup?.id ?? null);
-
-  // Surface tenant invites the user hasn't accepted yet. Skip any for the
-  // active tenant (they're already in it) — the pending-invite unique index
-  // and the acceptance handler already ensure the membership side is clean,
-  // but filtering here keeps the banner from being noisy.
-  type PendingInvite = {
-    id: string;
-    token: string;
-    tenant_id: string;
-    role: "admin" | "member";
-    expires_at: string;
-    tenants: { name: string } | null;
-  };
-  const pendingInvites = ((pendingInvitesRes.data ?? []) as unknown as PendingInvite[]).filter(
-    (i) => i.tenant_id !== tenantId,
-  );
 
   return (
     <ViewTransition
@@ -321,12 +300,9 @@ export default async function DashboardPage() {
             </div>
             <div className="hidden md:flex" style={{ gap: 8 }}>
               <NotificationsButton
-                items={pendingInvites.map((i) => ({
-                  id: i.id,
-                  text: `You've been invited to join ${i.tenants?.name ?? "another tenant"}.`,
-                  href: `/auth/accept-invite?token=${encodeURIComponent(i.token)}`,
-                  action: `Accept ${i.tenants?.name ?? "invite"}`,
-                }))}
+                items={inviteItems(pendingInvites)}
+                notifications={feed.notifications}
+                unreadCount={feed.unreadCount}
               />
               {showDesktopLogExpense && (
                 <Link

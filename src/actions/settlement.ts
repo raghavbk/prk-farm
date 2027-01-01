@@ -6,6 +6,7 @@ import { getCurrentUser } from "@/lib/auth";
 import { getActiveTenantId } from "@/lib/tenant";
 import { canManageTenant } from "@/lib/platform";
 import { logAction } from "@/lib/audit";
+import { notifyExpenseChange } from "@/lib/notify";
 import { settlementDescription } from "@/lib/settlement-label";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
@@ -106,6 +107,7 @@ export async function recordSettlement(
     resourceId: expense.id,
     metadata: { fromId, toId, amount, date },
   });
+  await notifyExpenseChange({ event: "created", tenantId, actorId: user.id, expenseId: expense.id });
 
   revalidatePath(`/groups/${groupId}`);
   redirect(`/groups/${groupId}`);

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { I } from "./icons";
 import { ThemeToggle } from "./theme-toggle";
+import { NotificationsButton, type NotificationsButtonProps } from "@/components/notifications-button";
 import { isWorkflowPath } from "@/lib/workflow";
 import { useCurrentGroup, type GroupSummary } from "@/components/use-active-group";
 
@@ -11,6 +12,8 @@ type Props = {
   tenantName: string;
   /** The tenant's groups (to name the current group). */
   groups?: GroupSummary[];
+  /** Bell contents; no bell when omitted (previews). */
+  bell?: NotificationsButtonProps;
 };
 
 const tenantStyle: React.CSSProperties = {
@@ -22,7 +25,7 @@ const tenantStyle: React.CSSProperties = {
   minWidth: 0,
 };
 
-export function MobileTopBar({ tenantName, groups = [] }: Props) {
+export function MobileTopBar({ tenantName, groups = [], bell }: Props) {
   const pathname = usePathname() ?? "/";
   // Inside a group workflow the tenant switcher is disabled (lib/workflow.ts).
   const locked = isWorkflowPath(pathname);
@@ -108,7 +111,11 @@ export function MobileTopBar({ tenantName, groups = [] }: Props) {
           </>
         )}
       </div>
-      <ThemeToggle compact />
+      <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+        <ThemeToggle compact />
+        {/* Last, so its panel lines up with the screen edge. */}
+        {bell && <NotificationsButton {...bell} />}
+      </div>
     </header>
   );
 }
