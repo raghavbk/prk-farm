@@ -115,32 +115,32 @@ export type ActivityInput = {
 const YMD = /^\d{4}-\d{2}-\d{2}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-function isRealDate(v: string): boolean {
+export function isRealDate(v: string): boolean {
   if (!YMD.test(v)) return false;
   const d = new Date(`${v}T00:00:00Z`);
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v;
 }
 
-function text(fd: FormData, name: string): string {
+export function formText(fd: FormData, name: string): string {
   const v = fd.get(name);
   return typeof v === "string" ? v.trim() : "";
 }
 
 export function parseActivityForm(fd: FormData): { value: ActivityInput } | { error: string } {
-  const category = text(fd, "category");
+  const category = formText(fd, "category");
   if (!isActivityCategory(category)) return { error: "Choose what kind of activity this is" };
 
   // A blank title falls back to the category name ("Pump set").
-  const title = (text(fd, "title") || categoryInfo(category).label).replace(/\s+/g, " ");
+  const title = (formText(fd, "title") || categoryInfo(category).label).replace(/\s+/g, " ");
   if (title.length > 120) return { error: "Keep the title to 120 characters or fewer" };
 
-  const date = text(fd, "date");
+  const date = formText(fd, "date");
   if (!isRealDate(date)) return { error: "Date is required" };
 
-  const notes = text(fd, "notes");
+  const notes = formText(fd, "notes");
   if (notes.length > 2000) return { error: "Notes must be 2,000 characters or fewer" };
 
-  const qtyRaw = text(fd, "quantity").replace(/,/g, "");
+  const qtyRaw = formText(fd, "quantity").replace(/,/g, "");
   let quantity: number | null = null;
   if (qtyRaw) {
     const n = Number(qtyRaw);
@@ -148,15 +148,15 @@ export function parseActivityForm(fd: FormData): { value: ActivityInput } | { er
     if (n >= 1e10) return { error: "Quantity is too large" };
     quantity = Math.round(n * 100) / 100;
   }
-  const unit = text(fd, "unit").replace(/\s+/g, " ");
+  const unit = formText(fd, "unit").replace(/\s+/g, " ");
   if (unit.length > 24) return { error: "Unit must be 24 characters or fewer" };
   if (unit && quantity === null) return { error: "Add a quantity for the unit, or clear the unit" };
 
-  const followUp = text(fd, "follow_up_on");
+  const followUp = formText(fd, "follow_up_on");
   if (followUp && !isRealDate(followUp)) return { error: "Next due date isn't a valid date" };
   if (followUp && followUp < date) return { error: "Next due date can't be before the activity date" };
 
-  const expenseId = text(fd, "expense_id");
+  const expenseId = formText(fd, "expense_id");
   if (expenseId && !UUID.test(expenseId)) return { error: "Linked expense not found" };
 
   return {

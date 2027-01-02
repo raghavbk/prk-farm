@@ -3,6 +3,7 @@ import {
   buildNotifications,
   notificationHref,
   notificationText,
+  reminderText,
   type ExpenseSnapshot,
 } from "../notifications";
 
@@ -105,8 +106,25 @@ describe("notificationText", () => {
 });
 
 describe("notificationHref", () => {
+  const row = { id: "n1", group_id: "g1", created_at: "", read_at: null };
+  const expenseRow = { ...row, type: "expense.created" as const, data: { amount: 1 } };
   it("links to the expense, or the group once it's deleted", () => {
-    expect(notificationHref({ group_id: "g1", expense_id: "e1" })).toBe("/groups/g1#expense-e1");
-    expect(notificationHref({ group_id: "g1", expense_id: null })).toBe("/groups/g1");
+    expect(notificationHref({ ...expenseRow, expense_id: "e1" })).toBe("/groups/g1#expense-e1");
+    expect(notificationHref({ ...expenseRow, expense_id: null })).toBe("/groups/g1");
+  });
+
+  it("links reminders to their day on the calendar", () => {
+    const data = { title: "Urea", dueOn: "2027-01-05" };
+    expect(notificationHref({ ...row, expense_id: null, type: "reminder.plan", data })).toBe("/calendar?day=2027-01-05");
+  });
+});
+
+describe("reminderText", () => {
+  it("is relative to the viewer's today", () => {
+    const r = { title: "Urea", dueOn: "2027-01-05" };
+    expect(reminderText(r, "2027-01-01")).toBe("Due 5 Jan: Urea");
+    expect(reminderText(r, "2027-01-04")).toBe("Due tomorrow: Urea");
+    expect(reminderText(r, "2027-01-05")).toBe("Due today: Urea");
+    expect(reminderText(r, "2027-01-08")).toBe("Overdue since 5 Jan: Urea");
   });
 });

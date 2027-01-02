@@ -25,28 +25,30 @@ type Props = {
   today: string;
   expenses: ActivityExpenseOption[];
   initial?: ActivityInitial;
+  /** New entries: starting values. With planId, saving marks that plan done. */
+  prefill?: { planId?: string; category?: ActivityCategory; title?: string; notes?: string | null };
   /** Edit mode only: false shows the entry read-only. */
   canEdit?: boolean;
 };
 
 // Log Activity / Edit Activity. One form for both, like ExpenseEditor.
-export function ActivityForm({ groupId, today, expenses, initial, canEdit = true }: Props) {
+export function ActivityForm({ groupId, today, expenses, initial, prefill, canEdit = true }: Props) {
   const editing = !!initial;
   const [state, formAction, pending] = useActionState<ActivityResult, FormData>(
     editing ? updateActivity : createActivity,
     undefined,
   );
-  const [category, setCategory] = useState<ActivityCategory>(initial?.category ?? "planting");
+  const [category, setCategory] = useState<ActivityCategory>(initial?.category ?? prefill?.category ?? "planting");
   // Controlled fields, submitted via onSubmit rather than <form action>:
   // React 19 resets a form after its action runs, which wipes the fields
   // when the server returns a validation error (and resets <select>s even
   // when they're controlled).
   const [f, setF] = useState({
-    title: initial?.title ?? "",
+    title: initial?.title ?? prefill?.title ?? "",
     date: initial?.date ?? today,
     quantity: initial?.quantity != null ? String(initial.quantity) : "",
     unit: initial?.unit ?? "",
-    notes: initial?.notes ?? "",
+    notes: initial?.notes ?? prefill?.notes ?? "",
     follow_up_on: initial?.follow_up_on ?? "",
     expense_id: initial?.expense_id ?? "",
   });
@@ -72,6 +74,7 @@ export function ActivityForm({ groupId, today, expenses, initial, canEdit = true
       >
         <input type="hidden" name="groupId" value={groupId} />
         {initial && <input type="hidden" name="activityId" value={initial.id} />}
+        {prefill?.planId && <input type="hidden" name="planId" value={prefill.planId} />}
 
         <div>
           <label htmlFor="category" className="section-label mb-2 block">
@@ -190,7 +193,7 @@ export function ActivityForm({ groupId, today, expenses, initial, canEdit = true
             className="input-warm"
           />
           <p style={{ fontSize: 12, color: "var(--ink-3)", marginTop: 6 }}>
-            Next dose, service or bill. It shows under &ldquo;Coming up&rdquo; on the Timeline until someone
+            Next dose, service or bill. Everyone in the group is reminded the day before and on the day, until someone
             logs the next {info.label.toLowerCase()} entry for this group.
           </p>
         </div>

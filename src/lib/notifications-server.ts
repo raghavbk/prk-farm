@@ -1,8 +1,12 @@
 import { cache } from "react";
 import { createClient } from "@/lib/supabase/server";
+import { ymdInTimeZone } from "@/lib/timezone";
+import { getViewerTimeZone } from "@/lib/timezone-server";
 import {
+  isReminder,
   notificationHref,
   notificationText,
+  reminderText,
   type ActivityNotification,
   type NotificationRow,
 } from "@/lib/notifications";
@@ -15,6 +19,10 @@ export type NotificationFeed = { notifications: ActivityNotification[]; unreadCo
 // count. cache()'d: the layout (mobile bell) and Overview share one fetch.
 export const getNotificationFeed = cache(async (tenantId: string, userId: string): Promise<NotificationFeed> => {
   const supabase = await createClient();
+  // Calendar reminders are brought up to date on load (migration 016).
+  const { error: syncError } = await supabase.rpc("sync_my_reminders", { p_tenant_id: tenantId });
+  if (syncError) console.error("notifications: could not update reminders", syncError);
+  const today = ymdInTimeZone(await getViewerTimeZone());
   const [listRes, unreadRes] = await Promise.all([
     supabase
       .from("notifications")
@@ -41,7 +49,7 @@ export const getNotificationFeed = cache(async (tenantId: string, userId: string
   const rows = (listRes.data ?? []) as unknown as Row[];
 
   // Settlements name both parties; look up the ones that aren't the viewer.
-  const ids = new Set(rows.flatMap((r) => [r.data.fromId, r.data.toId]).filter((id): id is string => !!id));
+  const ids = new Set(rows.flatMap((r) => (isReminder(r) ? [] : [r.data.fromId, r.data.toId])).filter((id): id is string => !!id));
   ids.delete(userId);
   const { data: people } = ids.size
     ? await supabase.from("profiles").select("id, display_name").in("id", [...ids])
@@ -51,7 +59,9 @@ export const getNotificationFeed = cache(async (tenantId: string, userId: string
   return {
     notifications: rows.map((r) => ({
       id: r.id,
-      text: notificationText(r, r.actor?.display_name ?? "Someone", userId, (id) => names.get(id) ?? "a former member"),
+      text: isReminder(r)
+        ? reminderText(r.data, today)
+        : notificationText(r, r.actor?.display_name ?? "Someone", userId, (id) => names.get(id) ?? "a former member"),
       groupName: r.groups?.name ?? "",
       href: notificationHref(r),
       createdAt: r.created_at,

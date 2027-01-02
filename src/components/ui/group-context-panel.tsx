@@ -41,6 +41,7 @@ export function GroupContextPanel({ group, pathname, isTenantAdmin, locked }: Pr
       : [
           { href: `${base}/expenses/new`, label: "Log expense", Icon: I.plus, active: false, accent: true },
           { href: `${base}/activities/new`, label: "Log activity", Icon: I.leaf, active: false },
+          { href: `${base}/plans/new`, label: "Plan work", Icon: I.calendar, active: false },
         ]),
     { href: `${base}/settle`, label: "Settle up", Icon: I.scale, active: pathname === `${base}/settle` },
     ...(isTenantAdmin

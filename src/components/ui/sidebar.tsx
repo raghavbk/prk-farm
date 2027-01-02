@@ -59,6 +59,7 @@ export function Sidebar({
     { href: "/", label: "Overview", Icon: I.home, match: (p) => p === "/" },
     { href: "/balances", label: "Balances", Icon: I.scale, match: (p) => p.startsWith("/balances") },
     { href: "/groups", label: "All groups", Icon: I.users, match: (p) => p === "/groups" || p === "/groups/new" },
+    { href: "/calendar", label: "Calendar", Icon: I.calendar, match: (p) => p.startsWith("/calendar") },
     { href: "/timeline", label: "Timeline", Icon: I.chart, match: (p) => p.startsWith("/timeline") },
     { href: "/reports", label: "Reports", Icon: I.receipt, match: (p) => p.startsWith("/reports") },
   ];

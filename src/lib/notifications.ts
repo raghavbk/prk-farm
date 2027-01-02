@@ -1,10 +1,12 @@
 // In-app notifications: types, who gets one, and how it reads. Pure, so it's
 // shared by the writer (lib/notify.ts), the reader
 // (lib/notifications-server.ts) and tests.
+import { calendarDayHref } from "@/lib/calendar";
 import { expenseHref } from "@/lib/expense-links";
-import { formatInr } from "@/lib/format";
+import { formatCalendarDate, formatInr } from "@/lib/format";
 import { toPaise } from "@/lib/money";
 import { payersOf } from "@/lib/payers";
+import { addDaysYmd } from "@/lib/timezone";
 
 export type NotificationEvent = "created" | "updated" | "deleted";
 export type NotificationType =
@@ -14,6 +16,10 @@ export type NotificationType =
   | "settlement.recorded"
   | "settlement.updated"
   | "settlement.deleted";
+
+/** Calendar reminders, written by sync_my_reminders() (migration 016). */
+export type ReminderType = "reminder.plan" | "reminder.follow_up";
+export type ReminderData = { title: string; dueOn: string };
 
 /** Display snapshot stored in notifications.data. */
 export type NotificationData = {
@@ -30,13 +36,11 @@ export type NotificationData = {
 
 export type NotificationRow = {
   id: string;
-  type: NotificationType;
   group_id: string;
   expense_id: string | null;
-  data: NotificationData;
   created_at: string;
   read_at: string | null;
-};
+} & ({ type: NotificationType; data: NotificationData } | { type: ReminderType; data: ReminderData });
 
 /** What the bell renders. */
 export type ActivityNotification = {
@@ -120,7 +124,7 @@ function rupees(amount: number): string {
 
 /** One-line text as shown to `viewerId`. `nameOf` resolves member ids. */
 export function notificationText(
-  n: Pick<NotificationRow, "type" | "data">,
+  n: { type: NotificationType; data: NotificationData },
   actorName: string,
   viewerId: string,
   nameOf: (id: string) => string,
@@ -146,6 +150,20 @@ export function notificationText(
   }
 }
 
-export function notificationHref(n: Pick<NotificationRow, "group_id" | "expense_id">): string {
+/** "Due tomorrow: Second urea dose", relative to the viewer's today. */
+export function reminderText({ title, dueOn }: ReminderData, today: string): string {
+  const date = formatCalendarDate(dueOn, { day: "numeric", month: "short" });
+  if (dueOn < today) return `Overdue since ${date}: ${title}`;
+  if (dueOn === today) return `Due today: ${title}`;
+  if (dueOn === addDaysYmd(today, 1)) return `Due tomorrow: ${title}`;
+  return `Due ${date}: ${title}`;
+}
+
+export function isReminder<T extends { type: string }>(n: T): n is Extract<T, { type: ReminderType }> {
+  return n.type === "reminder.plan" || n.type === "reminder.follow_up";
+}
+
+export function notificationHref(n: NotificationRow): string {
+  if (isReminder(n)) return calendarDayHref(n.data.dueOn);
   return n.expense_id ? expenseHref(n.group_id, n.expense_id) : `/groups/${encodeURIComponent(n.group_id)}`;
 }
