@@ -112,6 +112,16 @@ export function MobileTopBar({ tenantName, groups = [], bell }: Props) {
         )}
       </div>
       <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+        {/* The tab bar is full, so the calendar lives up here. */}
+        <Link
+          href="/calendar"
+          className="btn btn-ghost"
+          aria-label="Calendar"
+          aria-current={pathname.startsWith("/calendar") ? "page" : undefined}
+          style={{ width: 36, height: 36, padding: 0, borderRadius: 10 }}
+        >
+          <I.calendar size={16} />
+        </Link>
         <ThemeToggle compact />
         {/* Last, so its panel lines up with the screen edge. */}
         {bell && <NotificationsButton {...bell} />}

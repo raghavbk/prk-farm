@@ -2,37 +2,13 @@
 
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
-import { getCurrentUser } from "@/lib/auth";
-import { getActiveTenantId } from "@/lib/tenant";
-import { canManageTenant } from "@/lib/platform";
 import { logAction } from "@/lib/audit";
+import { groupContext, type GroupActionContext } from "@/lib/group-action-context";
 import { parseActivityForm, type ActivityInput } from "@/lib/activities";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 
 export type ActivityResult = { error: string } | undefined;
-
-type Ctx = { userId: string; tenantId: string; groupId: string; isAdmin: boolean; isMember: boolean };
-
-// The group must be in the active tenant, and the user a member of it (or a
-// tenant admin, who writes through the service role like expenses do).
-async function groupContext(groupId: string): Promise<Ctx | { error: string }> {
-  const user = await getCurrentUser();
-  if (!user) return { error: "Not authenticated" };
-  const tenantId = await getActiveTenantId();
-  if (!tenantId) return { error: "No active tenant" };
-  if (!groupId) return { error: "Group not found" };
-
-  const supabase = await createClient();
-  const [{ data: group }, { data: membership }, isAdmin] = await Promise.all([
-    supabase.from("groups").select("id").eq("id", groupId).eq("tenant_id", tenantId).maybeSingle(),
-    supabase.from("group_members").select("user_id").eq("group_id", groupId).eq("user_id", user.id).maybeSingle(),
-    canManageTenant(tenantId),
-  ]);
-  if (!group) return { error: "Group not found" };
-  if (!membership && !isAdmin) return { error: "You are not a member of this group" };
-  return { userId: user.id, tenantId, groupId, isAdmin, isMember: !!membership };
-}
 
 // The linked expense must be a real (non-settlement) expense in this group.
 async function checkExpense(groupId: string, expenseId: string | null): Promise<string | null> {
@@ -50,6 +26,7 @@ async function checkExpense(groupId: string, expenseId: string | null): Promise<
 
 function done(groupId: string): never {
   revalidatePath("/timeline");
+  revalidatePath("/calendar");
   revalidatePath(`/groups/${groupId}`);
   redirect(`/timeline?show=activities&group=${encodeURIComponent(groupId)}`);
 }
@@ -64,6 +41,20 @@ export async function createActivity(_prev: ActivityResult, formData: FormData):
   const expenseError = await checkExpense(ctx.groupId, input.expense_id);
   if (expenseError) return { error: expenseError };
 
+  // Marking a plan done (any group member may). Checked before saving, so a
+  // plan someone else just completed doesn't get logged twice.
+  const planId = String(formData.get("planId") ?? "");
+  if (planId) {
+    const { data: plan } = await (await createClient())
+      .from("farm_plans")
+      .select("id, done_at")
+      .eq("id", planId)
+      .eq("group_id", ctx.groupId)
+      .maybeSingle();
+    if (!plan) return { error: "The plan was deleted. Log the activity without it from the Timeline." };
+    if (plan.done_at) return { error: "Someone has already marked this plan done" };
+  }
+
   const row = { ...input, group_id: ctx.groupId, created_by: ctx.userId };
   // Members insert with their own JWT (RLS checks membership). An admin who
   // isn't in the group goes through the service role.
@@ -71,17 +62,31 @@ export async function createActivity(_prev: ActivityResult, formData: FormData):
   const { data, error } = await writer.from("farm_activities").insert(row).select("id").single();
   if (error || !data) return { error: error?.message ?? "Couldn't save the activity" };
 
+  if (planId) {
+    // Service role: the plan may be someone else's. Checked above.
+    const { error: planError } = await createAdminClient()
+      .from("farm_plans")
+      .update({ done_at: new Date().toISOString(), activity_id: data.id })
+      .eq("id", planId)
+      .eq("group_id", ctx.groupId)
+      .is("done_at", null);
+    if (planError) {
+      await createAdminClient().from("farm_activities").delete().eq("id", data.id);
+      return { error: planError.message };
+    }
+  }
+
   await logAction({
     tenantId: ctx.tenantId,
     action: "activity.created",
     resourceType: "farm_activity",
     resourceId: data.id,
-    metadata: { groupId: ctx.groupId, category: input.category, date: input.date },
+    metadata: { groupId: ctx.groupId, category: input.category, date: input.date, ...(planId ? { planId } : {}) },
   });
   done(ctx.groupId);
 }
 
-async function loadOwned(activityId: string, ctx: Ctx): Promise<{ error: string } | { creator: string | null }> {
+async function loadOwned(activityId: string, ctx: GroupActionContext): Promise<{ error: string } | { creator: string | null }> {
   const supabase = await createClient();
   const { data } = await supabase
     .from("farm_activities")

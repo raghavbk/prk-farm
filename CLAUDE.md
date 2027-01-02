@@ -44,6 +44,7 @@ Server Components fetch data using `createClient()` (user's JWT via cookies). Se
 - **Ownership constraint**: `group_members.ownership_pct` must sum to 100% per group, enforced by a deferred constraint trigger in PostgreSQL. Batch membership operations work because the trigger fires at commit time.
 - **Expense splits snapshot**: When an expense is created, current ownership percentages are copied into `expense_splits.share_pct`. Editing an expense recalculates amounts from stored percentages, not current ownership.
 - **Notifications**: `notifyExpenseChange()` (`src/lib/notify.ts`) writes one row per other participant when an expense or settlement is added, edited or deleted (service role, best-effort). Call it from any new action that changes them. Bulk import deliberately doesn't notify. Users can only read their own rows and set `read_at`.
+- **Calendar and reminders**: `/calendar` combines `farm_plans` (planned work), activities, their open "Next due" dates, and expenses (`src/lib/calendar.ts`). Logging an activity with a `planId` marks the plan done. Reminders are `notifications` rows kept in step by the SQL function `sync_my_reminders()`, called when the bell loads; there is no cron. Its open-follow-up rule must match `openFollowUps()` in `src/lib/activities.ts`.
 - **Server Actions** use the `(prev, formData)` signature compatible with React 19's `useActionState`.
 
 ### Route structure
